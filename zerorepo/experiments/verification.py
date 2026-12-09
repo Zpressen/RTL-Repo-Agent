@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -125,6 +126,14 @@ def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path)
     result = {"status": "tool_error", "passed": False, "message": "",
               "input_fingerprint": descriptor["input_fingerprint"], "source_dir": str(generated_dir),
               "output_dir": str(output)}
+    if descriptor.get("repo_ablation") and generated_dir.is_dir():
+        error, files = check_system_submission(generated_dir, descriptor.get("fixed_headers", {}))
+        result["submitted_files"] = files
+        if error:
+            result.update(status="fail", failure_kind="submission", message=error,
+                          source_fingerprint=tree_fingerprint(generated_dir))
+            atomic_json(output / "evaluation.json", result)
+            return result
     kept = []
     original_temp = tempfile.TemporaryDirectory
 
@@ -163,9 +172,11 @@ def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path)
                 if detail.get("status") in {"tool_error", "compile_timeout", "simulation_timeout"}:
                     result.update(status="tool_error", passed=False)
                 result["verifier_status"] = detail.get("status")
-                if not detail and not passed:
+                if not passed:
                     text = str(message).lower()
-                    if any(marker in text for marker in ("not found", "file missing", "no such file", "timeout", "timed out")):
+                    if descriptor.get("repo_ablation") and text.startswith("verilator compilation failed"):
+                        result["failure_kind"] = "compile"
+                    elif not detail and any(marker in text for marker in ("not found", "file missing", "no such file", "timeout", "timed out")):
                         result["status"] = "tool_error"
         except Exception as exc:
             result.update(status="tool_error", message=f"{type(exc).__name__}: {exc}")
@@ -181,7 +192,65 @@ def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path)
     return result
 
 
-def write_launcher(path: Path, descriptor: Path, python: str, script: Path, history: Path) -> None:
+def check_system_submission(root: Path, fixed_headers: dict) -> tuple[str | None, list[str]]:
+    from .ablation import RTL_SUFFIXES
+    from .realbench import clean_code, unsafe_submission
+
+    tree_fingerprint(root)
+    files = [file for file in sorted(root.iterdir()) if file.is_file() and file.suffix in RTL_SUFFIXES]
+    names = [file.name for file in files]
+    allowed = {file.resolve() for file in files} | {(root / name).resolve() for name in fixed_headers}
+    for file in files:
+        if file.name in fixed_headers and hashlib.sha256(file.read_bytes()).hexdigest() != fixed_headers[file.name]:
+            return f"Canonical header was modified: {file.name}", names
+        problem = unsafe_submission(clean_code(file.read_text(encoding="utf-8")), root, root, allowed)
+        if problem:
+            return f"{file.name}: {problem}", names
+    return None, names
+
+
+def public_system_evaluation(result: dict) -> dict:
+    """Publish submitted-file diagnostics, DUT port errors and mismatch counts."""
+    status = result["status"]
+    public = {"status": status, "passed": status == "pass", "message": f"System verification: {status}"}
+    if status != "fail":
+        return public
+    if result.get("failure_kind") == "submission":
+        return {**public, "failure_kind": "submission", "message": result["message"]}
+    interface_errors = []
+    lines = []
+    for line in result.get("message", "").splitlines():
+        diagnostic = re.match(r"^(%(?:Error|Warning)(?:-[A-Z0-9_]+)?:\s+)([^:]+)(:\d+(?::\d+)?:\s*)(.*)$", line)
+        if diagnostic and Path(diagnostic[2]).name in result.get("submitted_files", ()):
+            lines.append(diagnostic[1] + Path(diagnostic[2]).name + diagnostic[3] + diagnostic[4])
+        elif diagnostic and diagnostic[1].startswith("%Error"):
+            if diagnostic[1].startswith("%Error-PINNOTFOUND:"):
+                pin = re.fullmatch(r"Pin not found: ('[\w$]+')", diagnostic[4])
+                if pin:
+                    interface_errors.append(f"%Error: DUT is missing port {pin[1]}")
+            else:
+                pin = re.fullmatch(r"Instance attempts to connect to ('[\w$]+'), but it is a variable", diagnostic[4])
+                if pin:
+                    interface_errors.append(f"%Error: DUT is missing port {pin[1]} (declared as an internal signal)")
+        else:
+            mismatch = re.match(r"^(?:Hint: )?(Output '[\w$.\[\]:-]+' has \d+ mismatches(?:\. First at time \d+)?|"
+                                r"Total mismatched samples is \d+(?: out of \d+ samples)?)", line)
+            if mismatch:
+                lines.append("Hint: " + mismatch[1])
+    if result.get("failure_kind") == "compile":
+        # The reviewer consumes the message as well as the launcher exit code.
+        # Keep the compile failure recognizable even without a publishable diagnostic.
+        diagnostics = dict.fromkeys([*interface_errors, *lines])
+        public.update(failure_kind="compile", message="\n".join(["%Error: Verilator compilation failed", *diagnostics]))
+    elif lines or interface_errors:
+        from zerorepo.rtl_impl.debug_agent.sim_reviewer import sim_review_mismatch_cnt
+        message = "\n".join([*interface_errors, *lines])
+        public.update(message=message, mismatches=sim_review_mismatch_cnt(message))
+    return public
+
+
+def write_launcher(path: Path, descriptor: Path, python: str, script: Path, history: Path,
+                   *, private_evidence: bool = False, system_ablation: bool = False) -> None:
     """Public CLI and ZeroRepo verify_system entrypoints share the same adapter."""
     source = f'''# Generated experiment verification entrypoint; do not edit.
 import json
@@ -194,7 +263,11 @@ import time
 def verify_system(generated_dir):
     output = Path(tempfile.mkdtemp(prefix="check-", dir={str(history)!r}))
     command = [{python!r}, {str(script)!r}, "_verify", {str(descriptor)!r}, str(Path(generated_dir).resolve()), str(output)]
-    process = subprocess.run(command, cwd=output)
+    if {private_evidence!r}:
+        with (output / "verifier_launcher.log").open("w") as log:
+            process = subprocess.run(command, cwd=output, stdout=log, stderr=subprocess.STDOUT)
+    else:
+        process = subprocess.run(command, cwd=output)
     result_path = output / "evaluation.json"
     result = json.loads(result_path.read_text()) if result_path.is_file() else {{"status": "tool_error", "message": "Verifier exited without a result"}}
     record = {{"time": time.time(), "status": result["status"], "output": str(output),
@@ -205,7 +278,18 @@ def verify_system(generated_dir):
             stream.write(json.dumps(record) + "\\n")
     # Existing ZeroRepo reviewers consume evidence in their own working dir.
     work = Path.cwd().resolve()
-    for name in ("wave.vcd", "trace_report.json", "result.json", "evaluation.json", "source_manifest.json", "tb.sv", "compile.log", "sim.log", "compile_output.json", "sim_output.json"):
+    evidence = ("wave.vcd", "trace_report.json", "result.json", "evaluation.json", "source_manifest.json", "tb.sv", "compile.log", "sim.log", "compile_output.json", "sim_output.json")
+    if {private_evidence!r}:
+        if {system_ablation!r}:
+            from zerorepo.experiments.verification import public_system_evaluation
+            result = public_system_evaluation(result)
+        else:
+            from zerorepo.experiments.realbench import public_evaluation
+            result = public_evaluation(result, output)
+        for name in ("result.json", "evaluation.json"):
+            (work / name).write_text(json.dumps(result))
+        evidence = ("wave.vcd", "trace_report.json")
+    for name in evidence:
         source = output / name
         if not source.is_file() and work != output:
             (work / name).unlink(missing_ok=True)

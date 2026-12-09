@@ -1,14 +1,19 @@
 """Compiler syntax evidence for planning; never compile reference implementations."""
 from pathlib import Path
+from bisect import bisect_right
 import hashlib
+import json
+import os
 import re
 import shutil
+import subprocess
 import tempfile
 from xml.etree import ElementTree as ET
 
 from .artifact_store import atomic_write_json
 from .local_repair import fingerprint
-from zerorepo.rtl_impl.planning_version import PlanningEnvironmentError
+from zerorepo.rtl_impl.planning_version import PlanningEnvironmentError, StructureUnavailable
+from zerorepo.rtl_impl import reference_isolation
 
 
 def compiler_binary():
@@ -21,7 +26,7 @@ def compiler_binary():
 
 
 def check_compiler(code, *, interfaces=None, include_dirs=(), headers=(), evidence_dir=None, timeout=60,
-                   first_body_line=1):
+                   first_body_line=1, structure_fallback=False):
     """Return real compiler evidence and source-index groups from its XML AST.
 
     Child bodies are interface-only stubs. Warnings are not failures. Compiler
@@ -37,7 +42,8 @@ def check_compiler(code, *, interfaces=None, include_dirs=(), headers=(), eviden
         if p is None or Path(raw).name != raw:
             raise PlanningEnvironmentError(f'Frozen public header unavailable: {raw}')
         inputs[raw] = hashlib.sha256(p.read_bytes()).hexdigest()
-    source = ''.join(f'`include "{h}"\n' for h in headers) + code
+    header_prefix = ''.join(f'`include "{h}"\n' for h in headers)
+    source = header_prefix + code
     clean = re.sub(r'//[^\n]*|/\*.*?\*/', '', code, flags=re.S)
     match = re.search(r'\bmodule\s+([\w$]+)', clean)
     top = match[1] if match else '__missing_top__'
@@ -62,13 +68,22 @@ def check_compiler(code, *, interfaces=None, include_dirs=(), headers=(), eviden
     result = {'status': 'tool_error', 'net_select_groups': [], 'source_fingerprint': fingerprint(code),
               'header_fingerprints': inputs, 'evidence_directory': str(work) if not temporary else None}
     try:
+        allowed_headers = ()
+        if reference_isolation.enabled():
+            descriptor = os.environ.get('ZEROREPO_RTL_MODULE_DESCRIPTOR')
+            names = json.loads(Path(descriptor).read_text()).get('fixed_headers', headers) if descriptor else headers
+            allowed_headers = tuple(Path(directory) / name for directory in include_dirs for name in names
+                                    if Path(name).name == name and (Path(directory) / name).is_file())
+            cmd = reference_isolation.compiler_command(cmd, cwd=work, headers=allowed_headers)
         try:execution = compile_command(cmd, work, timeout, work / 'compile.log')
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             raise PlanningEnvironmentError(f'RTL compiler could not start: {exc}') from exc
         result['execution'] = execution
         text = execution['stderr'] + '\n' + execution['stdout']
         errors = re.findall(r'^%Error(?:-[^:\s]+)?:.*$', text, re.M)
-        resource_error = re.search(r'(?im)^%Error.*(?:Cannot find include|Cannot find file (?!containing module)|Unsupported:|Unknown option|Invalid option|Internal Error|Internal fault)', text)
+        missing_include = '' if reference_isolation.enabled() else 'Cannot find include|'
+        resource_error = re.search(r'(?im)^%Error.*(?:' + missing_include +
+            r'Cannot find file (?!containing module)|Unknown option|Invalid option|Internal Error|Internal fault)', text)
         if execution['timed_out'] or execution['exit_code'] < 0 or resource_error:
             raise PlanningEnvironmentError('RTL compiler environment interrupted: ' +
                 ('timeout' if execution['timed_out'] else text[-2000:]))
@@ -88,13 +103,105 @@ def check_compiler(code, *, interfaces=None, include_dirs=(), headers=(), eviden
         except (ValueError, IndexError, KeyError, TypeError) as exc:
             raise PlanningEnvironmentError(f'Unsupported compiler structural evidence: {exc}') from exc
         result.update(status='pass', errors=[], verified_writes=writes, net_select_groups=selects)
+        if structure_fallback:
+            result['blocking_selects'] = blocking_select_spans(root, candidate, source, len(header_prefix.encode()))
+            if '`' in source:
+                result['_preprocessed'] = preprocess_structure(
+                    tool, work, candidate, include_dirs, len(headers), timeout, allowed_headers)
         return result
     except PlanningEnvironmentError as exc:
         result['environment_error'] = str(exc)
         raise
     finally:
-        atomic_write_json(work / 'result.json', result)
+        atomic_write_json(work / 'result.json', {k: v for k, v in result.items() if k != '_preprocessed'})
         if temporary:temporary.cleanup()
+
+
+def preprocess_structure(tool, work, candidate, include_dirs, header_lines, timeout, allowed_headers=()):
+    """Read Verilator's line directives as provenance and omit them from the AST view."""
+    try:
+        cmd = [tool, '-E', '--sv', '-Wno-fatal', *(f'-I{d}' for d in include_dirs), str(candidate)]
+        if reference_isolation.enabled():
+            cmd = reference_isolation.compiler_command(cmd, cwd=work, headers=allowed_headers)
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, timeout=timeout)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise PlanningEnvironmentError(f'RTL structural preprocessing could not complete: {exc}') from exc
+    if proc.returncode:
+        raise PlanningEnvironmentError('RTL structural preprocessing failed: ' +
+                                       proc.stderr[-2000:].decode(errors='replace'))
+    source, rows = [], []
+    path, line = None, 0
+    for raw in proc.stdout.splitlines(keepends=True):
+        directive = re.fullmatch(rb'`line\s+(\d+)\s+"([^"]+)"\s+\d+\s*', raw)
+        if directive:
+            line = int(directive[1])
+            path = Path(directive[2].decode())
+            if not path.is_absolute():
+                path = work / path
+            continue
+        rows.append(line - header_lines if path == candidate else 0)
+        source.append(raw)
+        line += 1
+    if not any(row > 0 for row in rows):
+        raise PlanningEnvironmentError('RTL structural preprocessing lost candidate source locations')
+    return b''.join(source), rows
+
+
+def blocking_select_spans(root, candidate, source, prefix_bytes):
+    """Use compiler-proven blocking assignments to locate simple bit-select lvalues."""
+    raw = source.encode()
+    lines = [0, *(m.end() for m in re.finditer(b'\n', raw))]
+    file_ids = {n.get('id') for n in root.findall('./files/file') if n.get('filename') == str(candidate)}
+    spans = set()
+    for node in root.iter('assign'):
+        if len(node) != 2 or node[-1].tag not in {'sel', 'arraysel'} or not len(node[-1]):
+            continue
+        target = node[-1][0]
+        if target.tag != 'varref':
+            continue
+        assign = node.get('loc', '').split(',')
+        variable = target.get('loc', '').split(',')
+        if len(assign) != 5 or len(variable) != 5 or assign[:2] != variable[:2] or assign[0] not in file_ids:
+            continue
+        row = lines[int(assign[1]) - 1]
+        start, operator = row + int(variable[2]) - 1, row + int(assign[2]) - 1
+        lhs = raw[start:operator].rstrip()
+        if start >= prefix_bytes and raw[operator:operator+1] == b'=' and re.fullmatch(
+                rb'[A-Za-z_][\w$]*\s*\[[^\[\]:\n]+\]', lhs):
+            spans.add((start - prefix_bytes, start + len(lhs) - prefix_bytes))
+    return sorted(spans)
+
+
+def preprocessed_locations(original, expanded, rows, net_selects, blocking_selects):
+    """Translate compiler locations only when the matching token survives preprocessing."""
+    source_rows = original.splitlines(keepends=True)
+    source_starts = [0, *(m.end() for m in re.finditer(b'\n', original))]
+    offsets, expanded_rows = {}, {}
+    cursor = 0
+    for row, text in zip(rows, expanded.splitlines(keepends=True)):
+        if row > 0:
+            expanded_rows.setdefault(row, []).append((cursor, text))
+        cursor += len(text)
+    def locate(position, token, allow_shift=False):
+        row = bisect_right(source_starts, position)
+        column = position - source_starts[row - 1]
+        matches = expanded_rows.get(row, ())
+        if len(matches) != 1:
+            return None
+        start, text = matches[0]
+        if text == source_rows[row - 1]:
+            return start + column
+        if not allow_shift or text.count(token) != 1:
+            return None
+        return start + text.index(token)
+    groups = [[locate(pos, b'[') for pos in group] for group in net_selects]
+    spans = []
+    for start, end in blocking_selects:
+        token = original[start:end]
+        mapped = locate(start, token, allow_shift=True)
+        if mapped is not None:
+            spans.append((mapped, mapped + len(token)))
+    return [group for group in groups if None not in group and len(set(group)) == len(group)], spans
 
 
 def net_select_groups(root, candidate, source, prefix_bytes):
@@ -170,17 +277,27 @@ def checked_analysis(code, *, module_frame='', full_module=False, child_interfac
                 width = '' if width in {'', '1'} else width if width.startswith('[') else f'[{width}]'
                 declarations.append(f'{p["direction"]} {width} {p["name"]}')
             interfaces[name] = f'module {name}(' + ','.join(declarations) + '); endmodule'
+    def unavailable(value):
+        return value.analysis_mode != 'ast' or any('AST contains ERROR' in d for d in value.diagnostics)
+
     result = check_compiler(source, interfaces=interfaces, include_dirs=include_dirs,
-                            headers=headers, evidence_dir=evidence_dir, first_body_line=prefix.count('\n')+1)
-    report.syntax_check = {k:v for k,v in result.items() if k != 'execution'}
-    broken = report.analysis_mode != 'ast' or any('AST contains ERROR' in d for d in report.diagnostics)
-    if result['status'] == 'pass' and broken and result['net_select_groups']:
+                            headers=headers, evidence_dir=evidence_dir, first_body_line=prefix.count('\n')+1,
+                            structure_fallback=unavailable(report))
+    if result['status'] == 'pass' and unavailable(report):
+        groups = result['net_select_groups']
+        spans = result.get('blocking_selects', ())
+        preprocessed = result.pop('_preprocessed', None)
+        if preprocessed is not None:
+            expanded, rows = preprocessed
+            groups, spans = preprocessed_locations(source.encode(), expanded, rows, groups, spans)
+            preprocessed = expanded, [row - prefix.count('\n') for row in rows]
         report = analyze_rtl(code, module_frame=module_frame, full_module=full_module,
-            child_interfaces=child_interfaces, net_select_groups=result['net_select_groups'])
-        report.syntax_check = {k:v for k,v in result.items() if k != 'execution'}
-        report.diagnostics.append('Compiler validated original RTL; compiler-located array indices disambiguated for AST extraction')
-        broken = report.analysis_mode != 'ast' or any('AST contains ERROR' in d for d in report.diagnostics)
-    report.structural_status = 'unavailable' if broken else 'checked'
+            child_interfaces=child_interfaces, net_select_groups=groups, blocking_selects=spans,
+            preprocessed=preprocessed, function_returns=True)
+        if preprocessed is not None:
+            report.diagnostics.append('Structure checked on the compiler-preprocessed RTL view')
+    report.syntax_check = {k:v for k,v in result.items() if k != 'execution'}
+    report.structural_status = 'unavailable' if unavailable(report) else 'checked'
     if result['evidence_directory']:
         atomic_write_json(Path(result['evidence_directory']) / 'analysis.json', report.model_dump(mode='json'))
     return report
@@ -188,5 +305,5 @@ def checked_analysis(code, *, module_frame='', full_module=False, child_interfac
 
 def require_structure(report):
     if report.syntax_check['status'] == 'pass' and report.structural_status != 'checked':
-        raise PlanningEnvironmentError('Compiler accepted RTL, but structural extraction is unavailable; '
+        raise StructureUnavailable('Compiler accepted RTL, but structural extraction is unavailable; '
             'candidate retained, no model correction requested. ' + '; '.join(report.diagnostics))

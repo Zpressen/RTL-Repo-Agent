@@ -1,5 +1,6 @@
 """Budget boundaries, locking, restart and immutable final candidate selection."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import threading
 import time
@@ -63,6 +64,43 @@ def test_unchanged_rechecks_are_cached_but_reverting_consumes_a_revision(tmp_pat
     budget.verify_submission(directory, source(rtl, 0), tmp_path / "revert", verifier(calls))
     assert budget.summary(directory)["repair_rounds_used"] == 2
     assert len(calls) == 3
+
+
+def test_repo_codex_budget_deduplicates_and_caps_revisions(tmp_path):
+    ledger = tmp_path / "budget"
+    history = tmp_path / "history"
+    budget.initialize_repo_codex(ledger, history)
+    rtl = tmp_path / "rtl"
+    calls = []
+    for i in range(31):
+        result = budget.verify_submission(ledger, source(rtl, i), history / f"check-{i}", verifier(calls))
+        assert result["repair_rounds_used"] == i
+    repeated = budget.verify_submission(ledger, source(rtl, 0), history / "check-repeat", verifier(calls))
+    assert repeated["cached"] and repeated["candidate_index"] == 0
+    rejected = budget.verify_submission(ledger, source(rtl, 31), history / "check-rejected", verifier(calls))
+    assert rejected["status"] == "repair_budget_exhausted"
+    assert len(calls) == 31 and budget.stop_required(ledger)
+    assert (budget.freeze_final(ledger, rtl) / "dut.v").read_text().endswith("version 30\n")
+
+
+def test_repo_codex_budget_recovers_legacy_history_without_accepting_more_candidates(tmp_path):
+    history = tmp_path / "history"
+    calls = []
+    for index, version in enumerate([0, 0, *range(1, 32)]):
+        output = history / f"check-{index}"
+        output.mkdir(parents=True)
+        rtl = source(output / "rtl", version)
+        result = verifier([])(rtl, output)
+        calls.append({"time": index, "status": result["status"], "output": str(output),
+                      "source_fingerprint": result["source_fingerprint"]})
+    log = history / "calls.jsonl"
+    log.write_text("".join(json.dumps(call) + "\n" for call in calls))
+    ledger = tmp_path / "budget"
+    budget.initialize_repo_codex(ledger, history)
+    assert budget.summary(ledger)["repair_rounds_used"] == 30
+    assert budget.stop_required(ledger)
+    assert (budget.freeze_final(ledger, source(tmp_path / "unsubmitted", 33)) / "dut.v").read_text().endswith("version 30\n")
+    assert len(log.read_text().splitlines()) == len(calls)
 
 
 def test_interrupted_validation_rechecks_same_snapshot_without_consuming_a_revision(tmp_path):

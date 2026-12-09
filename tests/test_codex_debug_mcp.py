@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -149,6 +151,72 @@ def test_mcp_exposes_only_the_task_scoped_codex_debug_tools() -> None:
     ]
 
 
+def test_kg_query_views_are_scoped_and_bounded(debug_session, monkeypatch):
+    from zerorepo.rtl_impl.debug_agent.kg_result_view import MAX_KG_VIEW_BYTES
+    from zerorepo.rtl_impl.debug_agent.tool_evidence import encode
+    from zerorepo.rtl_impl.kg_agent import kg_query_templates as templates
+
+    class Graph:
+        def is_enabled(self):
+            return True
+
+        def query(self, template, params, limit):
+            instances = [
+                {"instance_name": "unrelated", "child_module": "sibling"},
+                {"instance_name": "wanted", "child_module": "child",
+                 "normalized_connections": [{"p": "clk", "x": "clock", "direction": "input", "width": "1",
+                                             "target_uid": "internal_graph_identifier"}],
+                 "child_ports": [{"name": "clk"}]},
+            ]
+            if template == templates.GET_MODULE_INTERFACE:
+                rows = [{"module": "top", "ports": [
+                    {"name": f"port_{n}", "attrs": '{"dir":"input","width_expr":"[7:0]","signed":false}'}
+                    for n in range(250)
+                ], "parameters": [{"name": "WIDTH", "attrs": {"value_short": "8"}}]}]
+            elif template == templates.GET_CHILD_MODULE_CONTEXT:
+                rows = instances
+            elif template == templates.GET_INSTANCE_CONTEXT:
+                assert params["instance_name"] in {"wanted", "missing"}
+                rows = instances
+            else:
+                assert params["signal_name"] == "out"
+                rows = [{"signal_name": "out", "drivers": [
+                    {"kind": "Assign", "path": "top.v", "sl": 8, "el": 8, "attrs": {"rhs_short": "a ^ b"}}
+                ]}]
+            return {"rows": rows, "row_count": len(rows), "cypher": template, "summary": "verbose preview"}
+
+    monkeypatch.setattr(debug_session.state, "kg_service", Graph())
+    interface = debug_session.query_rtl_kg("module_interface", "top")
+    port_row = interface["result"]["rows"][0]
+    assert port_row["ports_count"] == 250 and interface["truncated"]
+    assert port_row["ports"][0] == {"name": "port_0", "direction": "input", "width": "[7:0]", "signed": False}
+    assert port_row["parameters"] == [{"name": "WIDTH", "value": "8"}]
+
+    hierarchy = debug_session.query_rtl_kg("module_instances", "top")
+    assert [row["instance_name"] for row in hierarchy["result"]["rows"]] == ["unrelated", "wanted"]
+    assert all("connections" not in row and "child_ports" not in row for row in hierarchy["result"]["rows"])
+
+    wiring = debug_session.query_rtl_kg("instance_connections", "top", instance_name="wanted")
+    assert wiring["result"]["row_count"] == 1
+    assert wiring["result"]["rows"][0]["connections"] == [
+        {"port": "clk", "expression": "clock", "direction": "input", "width": "1"}
+    ]
+    raw = debug_session.read_debug_evidence(wiring["evidence_id"])
+    raw_rows = json.loads(raw["content"])["result"]["rows"]
+    assert [row["instance_name"] for row in raw_rows] == ["wanted"]
+    assert raw_rows[0]["normalized_connections"][0]["target_uid"] == "internal_graph_identifier"
+    missing = debug_session.query_rtl_kg("instance_connections", "top", instance_name="missing")
+    assert missing["result"] == {"row_count": 0, "returned_rows": 0, "rows": []}
+
+    drivers = debug_session.query_rtl_kg("signal_drivers", "top", signal_name="out")
+    assert drivers["result"]["rows"][0]["drivers"] == [
+        {"kind": "Assign", "path": "top.v", "sl": 8, "el": 8, "rhs_short": "a ^ b"}
+    ]
+    for payload in (interface, hierarchy, wiring, missing, drivers):
+        assert len(encode(payload).encode()) <= MAX_KG_VIEW_BYTES
+        assert "cypher" not in payload["result"]
+
+
 def test_native_edit_evaluate_and_accept_advances_baseline(debug_session: CodexDebugSession) -> None:
     rtl_path = debug_session.merged_root / "top.v"
     rtl_path.write_text(EDITED_RTL, encoding="utf-8")
@@ -173,6 +241,63 @@ def test_native_edit_evaluate_and_accept_advances_baseline(debug_session: CodexD
     assert accepted["baseline_revision"] == 1
     assert debug_session.get_debug_status()["phase"] == "clean_accepted"
     assert rtl_path.read_text(encoding="utf-8") == EDITED_RTL
+
+
+def test_private_testbench_port_compile_error_reaches_mcp(run_descriptor, tmp_path, monkeypatch):
+    from zerorepo.experiments.common import ROOT, SCRIPT, atomic_json, tree_fingerprint
+    from zerorepo.experiments.verification import write_launcher
+    from zerorepo.rtl_impl.codex_debug import mcp_server
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    private_tb = snapshot / "private_testbench.sv"
+    message = (
+        "Verilator compilation failed:\n"
+        f"%Error: {private_tb}:428:4: Instance attempts to connect to 'flush_pulse', but it is a variable\n"
+        "  428 | .flush_pulse(unpublished_stimulus)\n"
+        f"%Error: {private_tb}:429:6: unpublished verifier diagnostic\n"
+    )
+    verifier = snapshot / "verifier.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        "def verify_system(generated_dir):\n"
+        "    Path('result.json').write_text('{\"status\": \"fail\"}')\n"
+        f"    return False, {message!r}\n",
+        encoding="utf-8",
+    )
+    task = tmp_path / "task.json"
+    atomic_json(task, {"repo_ablation": True, "snapshot": str(snapshot), "verifier": str(verifier),
+                       "input_fingerprint": tree_fingerprint(snapshot)})
+    launcher = run_descriptor.private_root / "verify.py"
+    write_launcher(launcher, task, sys.executable, SCRIPT, tmp_path / "history",
+                   private_evidence=True, system_ablation=True)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setattr(session_module, "check_syntax", lambda *_args, **_kwargs: (True, "lint ok"))
+    descriptor = run_descriptor.model_copy(update={"verify_script": launcher})
+    session = CodexDebugSession(descriptor)
+    monkeypatch.setattr(mcp_server, "_SESSION", session)
+
+    async def exercise():
+        baseline = await mcp_server.run_check("top_sim")
+        descriptor.top_rtl.write_text(EDITED_RTL, encoding="utf-8")
+        candidate = await mcp_server.validate_rtl_changes("evaluate")
+        return baseline, candidate
+
+    try:
+        baseline, candidate = asyncio.run(exercise())
+        assert baseline["status"] == "ok"
+        assert candidate["status"] == "evaluated"
+        assert candidate["lint_pass"] is True
+        assert candidate["sim_completed"] is False
+        for result in (baseline, candidate):
+            assert result["metrics_available"] is False
+            assert result["mismatch_count"] is None
+            assert result["sim_output_excerpt"].splitlines() == [
+                "%Error: Verilator compilation failed",
+                "%Error: DUT is missing port 'flush_pulse' (declared as an internal signal)",
+            ]
+    finally:
+        session.close()
 
 
 def test_codex_can_rollback_a_validated_candidate(debug_session: CodexDebugSession) -> None:
@@ -474,6 +599,135 @@ def test_codex_runner_accepts_only_mcp_committed_baseline(
     assert descriptor.top_rtl.read_text(encoding="utf-8") == EDITED_RTL
 
 
+def test_local_reference_isolation_keeps_mcp_available(run_descriptor, monkeypatch):
+    from zerorepo.rtl_impl import reference_isolation
+    from zerorepo.rtl_impl.codex_debug.local_bridge import CLIENT, SOCKET_PATH, serve_mcp
+
+    if not shutil.which("bwrap"):
+        pytest.skip("Linux bubblewrap is required")
+    monkeypatch.setenv(reference_isolation.ENVIRONMENT_FLAG, reference_isolation.POLICY)
+    descriptor = run_descriptor.private_root / "run_descriptor.json"
+    CodexDebugRunner._write_descriptor(descriptor, run_descriptor)
+    reference = run_descriptor.private_root / "hidden_ref.sv"
+    reference.write_text("unpublished reference")
+    cwd = run_descriptor.task_root
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    probe = ["/bin/sh", "-ec", 'test -r "$1"; test ! -w "$1"; test ! -e "$2"; '
+             '! ln -s "$2" "$3/alias.v"; printf generated > "$3/probe.v"', "probe",
+             str(run_descriptor.spec_paths[0]), str(reference), str(run_descriptor.merged_root)]
+    argv, child_env = reference_isolation.native_command(
+        probe, cwd=cwd, env=env, read_only=(run_descriptor.spec_root,), writable=(run_descriptor.merged_root,),
+    )
+    result = subprocess.run(argv, cwd=cwd, env=child_env, capture_output=True, timeout=10)
+    if result.returncode and b'NETLINK_ROUTE' in result.stderr:
+        pytest.skip('Host sandbox prevents creating an isolated network namespace')
+    result.check_returncode()
+    (run_descriptor.merged_root / "probe.v").unlink()
+
+    async def check_mcp(address):
+        argv, child_env = reference_isolation.native_command(
+            ["/usr/bin/python3", "-I", "-c", CLIENT, SOCKET_PATH], cwd=cwd, env=env,
+            read_only=(run_descriptor.spec_root,), writable=(run_descriptor.merged_root,),
+            mounts=((address, SOCKET_PATH),),
+        )
+        params = StdioServerParameters(command=argv[0], args=argv[1:], cwd=str(cwd), env=child_env)
+        async with stdio_client(params) as (incoming, outgoing), ClientSession(incoming, outgoing) as rpc:
+            await rpc.initialize()
+            reply = await rpc.call_tool("get_debug_status", {})
+            assert not reply.isError
+            assert reply.structuredContent["run_id"] == "test-run"
+            assert "unpublished reference" not in str(reply)
+
+    try:
+        with serve_mcp(descriptor, cwd, env) as address:
+            assert (run_descriptor.private_root / "session_state.json").is_file()
+            asyncio.run(asyncio.wait_for(check_mcp(address), 15))
+    except PermissionError as exc:
+        pytest.skip(f"Host sandbox prevents Unix socket binding: {exc}")
+
+
+@pytest.mark.parametrize('extra_url', [
+    'http://127.0.0.1:18957/v1',
+    'https://api.deepseek.com',
+])
+def test_isolated_provider_bridge_refuses_competing_model_address(tmp_path, extra_url):
+    from zerorepo.rtl_impl.codex_debug import provider_bridge
+
+    command = ['codex', 'exec', '-c', 'model_providers.test.base_url=' + json.dumps(extra_url)]
+    with pytest.raises(provider_bridge.RelayConfigurationError, match='exactly one local relay'):
+        with provider_bridge.isolated_codex(command, provider='test', base_url='http://127.0.0.1:1',
+                                            model='test', api_key='fixture', offset=2, cwd=tmp_path, env={}):
+            pytest.fail('Must reject conflicting configuration before starting Codex')
+
+
+def test_isolated_provider_bridge_rejects_outside_network_and_hosted_tools(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from zerorepo.rtl_impl import reference_isolation
+    from zerorepo.rtl_impl.codex_debug import provider_bridge
+
+    if not shutil.which('bwrap'):
+        pytest.skip('Linux bubblewrap is required')
+    requests = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append((self.path, self.headers.get('Authorization')))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(b'data: local mock endpoint\n\n')
+
+    try:
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+    except PermissionError as exc:
+        pytest.skip(f'Host sandbox prevents binding the mock model endpoint: {exc}')
+
+    probe = '''
+import json, socket, sys, urllib.error, urllib.request
+with socket.socket() as connection:
+    connection.settimeout(2)
+    assert connection.connect_ex(('127.0.0.1', int(sys.argv[1]))) != 0
+with open('/proc/net/route') as routes:
+    assert all(line.split()[1] != '00000000' for line in list(routes)[1:])
+url, key = sys.argv[2:]
+def call(path, model, tools):
+    request = urllib.request.Request(url + path, data=json.dumps(dict(model=model, tools=tools)).encode(),
+                                     headers={'Authorization': 'Bearer ' + key})
+    with urllib.request.urlopen(request, timeout=5) as result:
+        return result.read()
+for path, model, tools, expected in [('/arbitrary', 'mock-model', [], 404),
+    ('/responses', 'another-model', [], 400), ('/responses', 'mock-model', [{'type':'web_search'}], 400)]:
+    try:
+        call(path, model, tools)
+        raise AssertionError('Unexpected request allowed')
+    except urllib.error.HTTPError as error:
+        assert error.code == expected
+assert call('/responses', 'mock-model', [{'type':'function'}]) == b'data: local mock endpoint\\n\\n'
+'''
+    thread = Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with provider_bridge.serve_provider(f'http://127.0.0.1:{upstream.server_port}/upstream',
+                                            'mock-model', 'host-only-fixture-key') as address:
+            cmd, env = reference_isolation.native_command(
+                ['/usr/bin/python3', '-I', '-c', probe, str(upstream.server_port),
+                 provider_bridge.BASE_URL, provider_bridge.LOCAL_KEY], cwd=tmp_path, env=os.environ,
+                writable=(tmp_path,), mounts=((address, provider_bridge.SOCKET_PATH),),
+                launcher=('/usr/bin/python3', '-I', '-c', provider_bridge.CLIENT,
+                          provider_bridge.SOCKET_PATH, str(provider_bridge.PORT)),
+            )
+            result = subprocess.run(cmd, env=env, timeout=15, capture_output=True, check=True)
+            assert not result.stderr
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join()
+    assert requests == [('/upstream/responses', 'Bearer host-only-fixture-key')]
+
+
 def test_codex_command_uses_only_run_scoped_mcp_and_workspace(
     run_descriptor: CodexDebugRunDescriptor,
 ) -> None:
@@ -532,10 +786,12 @@ def test_codex_multi_agent_and_resume_command_are_explicitly_configured(
 
 
 @pytest.mark.parametrize('policy', ['free', 'kg_guided'])
+@pytest.mark.parametrize("output_limited", [False, True])
 def test_codex_runner_resumes_same_session_until_accepted_baseline_passes(
     run_descriptor: CodexDebugRunDescriptor,
     monkeypatch: pytest.MonkeyPatch,
     policy: str,
+    output_limited: bool,
 ) -> None:
     verifier = run_descriptor.private_root.parent / "verify.py"
     _write_parent_verifier(verifier)
@@ -561,7 +817,14 @@ def test_codex_runner_resumes_same_session_until_accepted_baseline_passes(
             ),
         )
         try:
+            if len(commands) == 1 and output_limited:
+                descriptor.top_rtl.write_text(SECOND_EDIT, encoding="utf-8")
+                return 1, False, (
+                    '{"type":"thread.started","thread_id":"session-123"}\n'
+                    '{"type":"turn.failed","error":{"message":"Incomplete response returned, reason: max_output_tokens"}}\n'
+                ), ""
             if len(commands) == 2:
+                assert descriptor.top_rtl.read_text(encoding="utf-8") == INITIAL_RTL
                 descriptor.top_rtl.write_text(EDITED_RTL, encoding="utf-8")
                 evaluated = current.validate_rtl_changes("evaluate")
                 current.validate_rtl_changes("accept", candidate_id=evaluated["candidate_id"])
@@ -575,7 +838,14 @@ def test_codex_runner_resumes_same_session_until_accepted_baseline_passes(
     assert len(commands) == 2
     assert commands[1][:3] == ["codex", "exec", "resume"]
     assert commands[1][-2] == "session-123"
+    assert ("previous response reached its output token limit" in commands[1][-1]) == output_limited
+    assert result.patch_attempts == 1
     for command in commands:
+        prompt = command[-1]
+        assert prompt.index("1. Start from one blocker.") < prompt.index("2. Read the smallest evidence")
+        assert prompt.index("2. Read the smallest evidence") < prompt.index("3. Repair one cause or a group of related failures")
+        assert "across modules if needed" in prompt
+        assert 'validate_rtl_changes(action="evaluate")' in prompt
         assert ('Graph-guided investigation:' in command[-1]) == (policy == 'kg_guided')
         if policy == 'kg_guided':
             assert 'Current investigation:' in command[-1]
@@ -589,17 +859,49 @@ def test_codex_runner_resumes_same_session_until_accepted_baseline_passes(
     }
 
 
+def test_codex_episode_guidance_keeps_only_one_investigation_frontier(run_descriptor):
+    descriptor = run_descriptor.model_copy(update={
+        "diagnosis_policy": "kg_guided", "verification_backend": "trusted_case",
+    })
+    large_excerpt = "large RTL excerpt " * 200
+    status = {
+        "phase": "clean_accepted",
+        "latest": {"verification_status": "fail", "mismatch_count": 3, "extra": large_excerpt},
+        "budgets": {"remaining_validation_trials": 29},
+        "investigation": {
+            "investigation_id": "current-investigation",
+            "method_status": "active",
+            "stale": False,
+            "frontier": [
+                {"module": "top", "signal": "first_signal", "time": 10, "excerpt": large_excerpt},
+                {"module": "top", "signal": "second_signal", "time": 11},
+            ],
+            "code_candidates": [{"code_excerpt": large_excerpt}],
+        },
+    }
+
+    guidance = "\n".join(CodexDebugRunner._episode_guidance(descriptor, status))
+
+    assert "current-investigation" in guidance
+    assert "first_signal" in guidance
+    assert "second_signal" not in guidance
+    assert "large RTL excerpt" not in guidance
+    assert '"remaining_validation_trials": 29' in guidance
+
+
+@pytest.mark.parametrize("timeout_seconds", [10, 0])
 def test_codex_runner_shares_one_wall_clock_deadline_across_resumes(
     run_descriptor: CodexDebugRunDescriptor,
     monkeypatch: pytest.MonkeyPatch,
+    timeout_seconds: int,
 ) -> None:
     verifier = run_descriptor.private_root.parent / "verify.py"
     verifier.write_text("def verify_system(_generated_dir):\n    return False, 'FAIL'\n", encoding="utf-8")
     descriptor = run_descriptor.model_copy(update={"verify_script": verifier})
     ticks = iter([100.0, 102.0, 106.0])
     monkeypatch.setattr(runner_module.time, "monotonic", lambda: next(ticks))
-    runner = CodexDebugRunner(timeout=10)
-    episode_timeouts: list[float] = []
+    runner = CodexDebugRunner(timeout=timeout_seconds)
+    episode_timeouts: list[float | None] = []
 
     def fake_process(
         _command: list[str],
@@ -607,7 +909,6 @@ def test_codex_runner_shares_one_wall_clock_deadline_across_resumes(
         timeout: float | None = None,
         **_kwargs: object,
     ) -> tuple[int, bool, str, str]:
-        assert timeout is not None
         episode_timeouts.append(timeout)
         if len(episode_timeouts) == 1:
             session = CodexDebugSession.from_descriptor_path(
@@ -616,13 +917,13 @@ def test_codex_runner_shares_one_wall_clock_deadline_across_resumes(
             )
             session.close()
             return 0, False, '{"type":"thread.started","thread_id":"session-123"}\n', ""
-        return 0, True, '{"type":"thread.started","thread_id":"session-123"}\n', ""
+        return (0, True, '{"type":"thread.started","thread_id":"session-123"}\n', "") if timeout_seconds else (1, False, "", "")
 
     monkeypatch.setattr(runner, "_run_process", fake_process)
     result = runner.run(descriptor)
     assert result.is_pass is False
-    assert episode_timeouts == [8.0, 4.0]
-    assert "timed out after 10s" in result.reason
+    assert episode_timeouts == ([8.0, 4.0] if timeout_seconds else [None, None])
+    assert ("timed out after 10s" in result.reason) == bool(timeout_seconds)
 
 
 def test_codex_command_uses_model_only_without_profile(

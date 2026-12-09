@@ -1,9 +1,15 @@
 """Shared runtime boundary; importing it never loads planner/model code."""
-PLANNING_VERSION = 'planning_compact_v1'
+PLANNING_VERSION = 'planning_compact_v3'
+UPGRADE_FROM = 'planning_compact_v1'
+MODULE_FLOW_VERSION = 'module_flow_v2'
 
 
 class PlanningEnvironmentError(RuntimeError):
     """Recoverable infrastructure interruption, not an agent functional failure."""
+
+
+class StructureUnavailable(PlanningEnvironmentError):
+    """Compilation passed, but static structural facts are incomplete."""
 
 
 def require_case_version(root):
@@ -12,18 +18,28 @@ def require_case_version(root):
     root = Path(root)
     marker = root / 'plan/state/planning_version.json'
     if marker.is_file():
-        if json.loads(marker.read_text()).get('version') == PLANNING_VERSION:return
+        version = json.loads(marker.read_text()).get('version')
+        if version == PLANNING_VERSION:return
+        upgrade = marker.with_name('planner_upgrade.json')
+        if upgrade.is_file():
+            data = json.loads(upgrade.read_text())
+            if version == data.get('from_version') == UPGRADE_FROM and data.get('to_version') == PLANNING_VERSION:
+                return
     else:
         # main.py initializes KG before PlannerRunner.run(). This connection
         # state is infrastructure metadata, not evidence of a legacy plan.
         bootstrap = root / 'plan/state/kg/rtl_kg_state.json'
         if not any(path != bootstrap for path in (root / 'plan').rglob('*.json')):
             return
-    raise ValueError('Legacy planning case is read-only with planning_compact_v1; use the frozen runtime or a new output directory')
+    raise ValueError(f'Legacy planning case is read-only with {PLANNING_VERSION}; use the matching frozen runtime or a new output directory')
 
 
 def require_batch_version(manifest):
-    if any(r['agent'] == 'zerorepo' for r in manifest.get('runs', [])) and manifest.get('planning_version') != PLANNING_VERSION:
-        raise ValueError('Legacy ZeroRepo batch is read-only with the new planner. Continue with '
-                         '.legacy_runtimes/pre_compact_*/resume.sh --batch <original-batch>; '
-                         'start a new batch for planning_compact_v1. No automatic conversion or sample regeneration.')
+    if not any(r['agent'] == 'zerorepo' for r in manifest.get('runs', [])):
+        return
+    if manifest.get('rtl_flow') == 'module' and manifest.get('rtl_flow_version') != MODULE_FLOW_VERSION:
+        raise ValueError('Legacy ZeroRepo module batch is read-only with this runtime. Continue with '
+                         'the matching module runtime or start a new batch.')
+    if manifest.get('planning_version') != PLANNING_VERSION:
+        raise ValueError(f'Legacy ZeroRepo batch is read-only with {PLANNING_VERSION}. Continue with '
+                         'the frozen runtime matching the batch planning version or start a new batch.')

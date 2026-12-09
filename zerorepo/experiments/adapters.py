@@ -15,19 +15,33 @@ from .verification import write_launcher
 from .repair_budget import MODULE_REPAIR_LIMIT
 
 
-def prompt_for(state: dict) -> str:
+def prompt_for(state: dict, *, native_repair: bool = False) -> str:
     attempt = Path(state["directory"])
     input_dir = attempt / "input"
     workspace = attempt / "workspace"
     spec = input_dir / "rtl_dataset" / state["task"] / state["spec_name"]
-    command = shlex.join([state["python"], str(input_dir / "verify.py"), str(workspace / "rtl")])
+    native_codex = native_repair or state['agent'] == 'codex'
+    verifier = ['/usr/bin/python3' if native_codex else state['python'], str(input_dir / 'verify.py')]
+    command = shlex.join([*verifier, str(workspace / 'rtl')])
+    if native_repair:
+        wave = shlex.join([*verifier, 'wave'])
+        return f"""修复 `{workspace / 'rtl'}` 里的现有系统 RTL。以 `{spec}`、`{input_dir / 'ours_plan'}` 和 `{input_dir / 'initial_evaluation.json'}` 为依据。
+先阅读初验失败信息和相关 RTL。如果初验编译失败，优先修复使设计无法进入仿真的错误。保持固定顶层接口及公开头文件内容原样。
+围绕当前失败完成一组相关修改，然后用以下命令验证：
+{command}
+根据验证结果决定下一组修改。需要波形时执行 `{wave} --check-dir <验证返回的工件目录> --mode first-divergence`，或用 `signals`、`probe` 进一步定位。
+最多验证 {state['repair_budget_limit']} 份不同的修订。同一份 RTL 的重复提交复用验证结果。按规格修复，禁止针对固定测试输入、周期或随机种子硬编码。将交付保存在原 RTL 目录并报告验证结果。"""
+    if state.get("ablation_group") == "ours_p_codex_gr":
+        return f"""阅读 `{spec}` 和 `{input_dir / 'ours_plan'}` 中的冻结规划，实现系统 DUT `{state['top_module']}`。
+按 `stage4/module_plans.json` 和各模块骨架生成完整的多文件 Verilog。将文件平铺写入 `{workspace / 'rtl'}`，顶层文件名使用 `{state['top_module']}.v`。使用公开的 `fixed_headers`，保持这些头文件内容原样。
+本会话只负责生成首版 RTL，可使用本地语法检查。框架会在你退出后执行系统验证，并另启修复会话。直接生成文件并汇报交付。"""
     if state.get("task_level") == "module":
-        wave = shlex.join([state["python"], str(SCRIPT), "wave"])
+        wave = shlex.join([*verifier, 'wave'] if native_codex else [state['python'], str(SCRIPT), 'wave'])
         return f"""阅读 `{spec}` 和同目录的 `task_context.json`，从零实现 RealBench 模块 `{state['top_module']}`。直接执行任务，不进入 Plan 模式等待确认。
 
 固定目标模块名、端口、参数和时序语义；只生成目标及必要的私有 helper。验证环境提供的 external_modules 不得重新生成或覆盖。交付使用 Verilog（不使用 SystemVerilog 专属语法），RTL/头文件全部放在 `{workspace / 'rtl'}`。宏头文件和依赖接口在公开输入中，允许复制未修改的宏头文件。
 
-允许读取任务资料仅限 `{input_dir}`、`{workspace}`、本次验证发布的日志/结果/波形；不得读取官方 RTL、oracle/build、其他目录的代码或历史实验，不搜索互联网。原输入和验证入口不得修改，testbench 不放入交付目录。
+只使用 `{input_dir}`、`{workspace}` 和本次验证发布的日志、结果、波形。禁止读取官方 RTL、oracle/build、历史实验或其他实现。禁止联网搜索、下载或克隆源码，包括公开仓库、镜像、压缩包及搜索 API。不得通过 curl、wget、git、脚本、插件或其他 Agent 获取外部代码。原输入和验证入口不得修改，testbench 不放入交付目录。
 
 分析接口、数据与控制流程后编码，然后运行统一验证入口：
 {command}
@@ -41,9 +55,15 @@ def prompt_for(state: dict) -> str:
 
 持续将设计、生成文件、修复依据与验证结果写入 `{attempt / 'process.md'}`。最后报告修复轮数及有证据的验证结果。
 """
+    boundary = ""
+    if state.get("ablation_group") == "codex_full":
+        boundary = (f"DUT 顶层是 `{state['top_module']}`。如有 `fixed_headers`，使用并保持其内容原样。"
+                    "将 RTL 文件平铺交付。通过统一验证入口提交首个完整候选，然后根据反馈修复。"
+                    "框架最多接收首版加 30 份不同的修订，同一份 RTL 的重复验证复用已有结果。"
+                    "达到上限时，框架冻结最后获准的 RTL 并执行独立终验。\n\n")
     return f"""阅读 `{spec}`，根据 Spec 从零完成这个系统级、多模块 RTL 任务。直接执行任务，不要进入 Plan 模式等待确认。
 
-允许读取的任务资料仅限 `{input_dir}` 和你本次的工作目录 `{workspace}`，以及验证入口提供的本次日志、结果和波形。禁止读取其他目录的代码、历史实验结果、其他 Agent 的输出或官方 Golden RTL；不得搜索互联网或使用已有实现。允许执行提供的验证入口和系统工具链，但不得查阅验证构建目录中的参考实现或由其生成的 C++ 代码。
+{boundary}允许读取的任务资料仅限 `{input_dir}` 和你本次的工作目录 `{workspace}`，以及验证入口提供的本次日志、结果和波形。禁止读取其他目录的代码、历史实验结果、其他 Agent 的输出或官方 Golden RTL；不得搜索互联网或使用已有实现。允许执行提供的验证入口和系统工具链，但不得查阅验证构建目录中的参考实现或由其生成的 C++ 代码。
 
 先分析 Spec，记录顶层和子模块划分、接口、数据流、控制逻辑和关键位宽，再开始编码。按功能拆分为多个 `.v` 文件，必须使用 Verilog，不使用 SystemVerilog 专属语法。所有交付 RTL 和头文件写入 `{workspace / 'rtl'}`；不要将 testbench 或参考实现放入交付目录。输入和验证入口不得修改。
 
@@ -64,11 +84,16 @@ def clean_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if not key.startswith(prefixes)}
 
 
-def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
+def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = False,
+            native_repair: bool = False) -> dict:
+    from zerorepo.rpg_gen.base.llm_client.providers import PROVIDER_DEEPSEEK, infer_provider
+
     attempt = Path(state["directory"])
     runtime, workspace, inputs = (attempt / name for name in ("runtime", "workspace", "input"))
     llm = config["llm"]
-    agent = state["agent"]
+    agent = "codex" if native_repair else "zerorepo" if repair else state["agent"]
+    group = state.get("ablation_group")
+    generation_only = group == "ours_p_codex_gr" and agent == "codex" and not native_repair
     options = agent_options(config, agent)
     python = python_binary(config)
     env = clean_environment()
@@ -85,20 +110,45 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
                 "RTL_EXPERIMENT_BASE_URL": llm.get("base_url") or ""})
     history = attempt / "verification/history"
     descriptor = Path(state["task_descriptor"])
-    if not dry_run:
-        write_launcher(inputs / "verify.py", descriptor, python, SCRIPT, history)
-    prompt = prompt_for(state)
-    if not dry_run:
-        (attempt / "prompt.txt").write_text(prompt, encoding="utf-8")
+    private_evidence = agent == "zerorepo" and (state.get("benchmark") == "realbench" or bool(group))
+    if not dry_run and not generation_only:
+        if agent == 'codex':
+            from .native_codex import VERIFY_CLIENT
+            inputs.mkdir(parents=True, exist_ok=True)
+            history.mkdir(parents=True, exist_ok=True)
+            (inputs / 'verify.py').write_text(VERIFY_CLIENT, encoding='utf-8')
+        else:
+            write_launcher(inputs / "verify.py", descriptor, python, SCRIPT, history, private_evidence=private_evidence,
+                           system_ablation=bool(group))
+    prompt = prompt_for(state, native_repair=native_repair)
+    if not dry_run and not repair:
+        (attempt / ("repair_prompt.txt" if native_repair else "prompt.txt")).write_text(prompt, encoding="utf-8")
     ignored = []
     command = []
     stdin = None
     if agent == "zerorepo":
+        if group or state.get('benchmark') == 'realbench' or frozen.get('rtl_debug', {}).get('backend') == 'codex':
+            from zerorepo.rtl_impl.reference_isolation import ENVIRONMENT_FLAG, POLICY
+            env[ENVIRONMENT_FLAG] = POLICY
+        if replay := state.get("debug_replay"):
+            from .common import atomic_json
+            replay_path = runtime / "debug_replay.json"
+            if not dry_run:
+                atomic_json(replay_path, replay)
+            env["ZEROREPO_DEBUG_REPLAY"] = str(replay_path)
         proxy = runtime / "oracle/system_task" / state["task"] / "verify_test"
         if not dry_run:
             shutil.copytree(inputs / "rtl_dataset" / state["task"] / "verify_test", proxy,
                             dirs_exist_ok=bool(state.get("continued_at")))
-            write_launcher(proxy / state["verifier_name"], descriptor, python, SCRIPT, history)
+            write_launcher(proxy / state["verifier_name"], descriptor, python, SCRIPT, history,
+                           private_evidence=private_evidence, system_ablation=bool(group))
+            if group:
+                from .ablation import install_headers
+                from zerorepo.rtl_impl.reference_isolation import COMPILER_HEADERS_ENV
+
+                fixed_headers = install_headers(workspace, inputs / "rtl_dataset" / state["task"] / "fixed_headers")
+                if fixed_headers:
+                    env[COMPILER_HEADERS_ENV] = json.dumps(fixed_headers)
             if state.get("task_level") == "module":
                 public = inputs / "rtl_dataset" / state["task"]
                 desc = json.loads(descriptor.read_text())
@@ -120,6 +170,13 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
         frozen.setdefault("rtl_debug", {}).update({"oracle_root": str(runtime / "oracle"),
             "toolchain_bin": state.get("toolchain_bin", ""), "codex_use_llm_config": True,
             "codex_model": "", "codex_profile": ""})
+        if group:
+            from .ablation import debug_backend
+
+            env["ZEROREPO_RTL_ABLATION"] = "repo"
+            debug = frozen["rtl_debug"]
+            debug.update(enabled=True, backend=debug_backend(group, config), codex_multi_agent=False)
+            debug.setdefault("codex_bin", binary(config, "codex"))
         if state.get("task_level") == "module":
             frozen["rtl_debug"]["max_trials"] = min(
                 MODULE_REPAIR_LIMIT, int(frozen["rtl_debug"].get("max_trials", MODULE_REPAIR_LIMIT)))
@@ -129,6 +186,8 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
                    "--phase", "rtl_planner", "--rtl-spec", state.get("resume_spec_path") or str(inputs / "rtl_dataset" / state["task"] / state["spec_name"]),
                    "--repo", str(workspace), "--checkpoint", str(workspace / "plan/state/kg"),
                    "--rtl-output-dir", str(workspace)]
+        if group and state.get("top_module"):
+            command.extend(["--rtl-top-module", state["top_module"]])
         if state.get("resume_from") or state.get("in_place_resume"):
             command.append("--resume")
         if state.get("task_level") == "module":
@@ -137,17 +196,20 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
         if state.get("rtl_flow") == "module":
             command.extend(["--rtl-flow", "module"])
     elif agent == "codex":
-        from zerorepo.rtl_impl.codex_debug.provider import API_KEY_ENV, model_catalog, provider_config
-        from zerorepo.rtl_impl.codex_debug.runner import CodexDebugRunner
+        from zerorepo.rtl_impl.reference_isolation import ENVIRONMENT_FLAG, POLICY
+        from zerorepo.rtl_impl.codex_debug.provider import model_catalog, provider_config
+        from zerorepo.rtl_impl.codex_debug.provider_bridge import BASE_URL
+        from zerorepo.rtl_impl.codex_debug.runner import CodexDebugRunner, TASK_SOURCE_POLICY
         from zerorepo.rtl_impl.debug_agent.config import OpenAIConfig
         shared = OpenAIConfig(model=llm["model"], api_key=llm.get("api_key"), base_url=llm.get("base_url"),
                               reasoning_effort=llm.get("extra", {}).get("reasoning_effort"))
         settings = provider_config(shared)
         # An entirely new home has no auth/session/MCP/skills/plugin history.
-        home = runtime / "codex_home"
+        home = runtime / ("codex_native_repair_home" if native_repair else "codex_home")
         if not dry_run:
             home.mkdir(mode=0o700, exist_ok=bool(state.get("continued_at")))
         settings.update({"approval_policy": "never", "sandbox_mode": "workspace-write",
+                         "sandbox_workspace_write": {"network_access": False},
                          "project_doc_max_bytes": 0,
                          "features": {"multi_agent": False, "plugins": False, "apps": False}})
         skill_roots = {parent / ".agents/skills" for parent in (workspace, *workspace.parents)}
@@ -160,14 +222,18 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
             if not dry_run:
                 (home / "models.json").write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
             settings["model_catalog_json"] = str(home / "models.json")
+        # Resolve provider-specific model metadata before substituting the local relay.
+        settings["model_providers"][settings["model_provider"]]["base_url"] = BASE_URL
         # --ignore-user-config still reads -c overrides, so provide the full
         # managed config explicitly instead of allowing a user's global file.
         if not dry_run:
             (home / "config.toml").write_text(CodexDebugRunner._serialize_toml(settings), encoding="utf-8")
-        env.update({"CODEX_HOME": str(home), API_KEY_ENV: llm.get("api_key") or ""})
-        command = [state.get("agent_binary") or binary(config, agent), "exec", "--json", "--ignore-user-config", "--ignore-rules",
+        env.update({"CODEX_HOME": str(home), ENVIRONMENT_FLAG: POLICY})
+        executable = state.get("agent_binary") if state["agent"] == agent else None
+        final_message = "repair_final_message.txt" if native_repair else "final_message.txt"
+        command = [executable or binary(config, agent), "exec", "--json", "--ignore-user-config", "--ignore-rules",
                    "--skip-git-repo-check", "--sandbox", "workspace-write", "--cd", str(workspace),
-                   "--add-dir", str(attempt), "--output-last-message", str(attempt / "logs/final_message.txt")]
+                   "--add-dir", str(attempt), "--output-last-message", str(attempt / "logs" / final_message)]
         def flatten(data, prefix=""):
             for name, item in data.items():
                 key = prefix + "." + name if prefix else name
@@ -178,16 +244,20 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
                     yield key + "=" + value
         for assignment in flatten(settings):
             command.extend(["-c", assignment])
-        if state.get("in_place_resume") and state.get("resume_phase") != "final_verification":
+        if state.get("in_place_resume") and state.get("resume_phase") != "final_verification" and (
+                not generation_only or state.get("ablation_phase") == "codex_generation"):
             session = state.get("continuation_session_id")
             if not session:
                 raise ValueError("Codex continuation requires this attempt's persisted session ID")
             # Parent exec options retain sandbox/workspace settings. Resume's
             # own parser accepts the explicit thread and follow-up via stdin.
             command.extend(["resume", session])
-            prompt = "继续被中断的原任务，保留现有代码与验证记录，并沿用剩余修复预算。先确认上次工具操作的完成状态，再从中断处继续。不要重新开始任务。"
+            prompt = ("继续按冻结规划完成首版 RTL，系统验证将由框架在本会话结束后执行。" if generation_only else
+                      "继续被中断的原任务，保留现有代码与验证记录，并沿用剩余修复预算。先确认上次工具操作的完成状态，再从中断处继续。不要重新开始任务。")
+            if state.get("output_limit_resume"):
+                prompt += " 上一轮达到单次输出上限。请把交付拆成短小的逐文件工具操作，每次写完保存，再继续下一部分。"
         command.append("-")
-        stdin = prompt
+        stdin = prompt + '\n\n' + TASK_SOURCE_POLICY
         ignored = ["temperature", "top_p", "max_tokens", "stop", "stream", "stream_include_usage"]
     elif agent == "claude_code":
         home = runtime / "claude_home"
@@ -225,6 +295,12 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
         env.update({key: str(value).format_map(env_values) for key, value in options.get("env", {}).items()})
         stdin = prompt if options.get("prompt_stdin", True) else None
         ignored = ["temperature", "top_p", "max_tokens", "stop", "stream", "stream_include_usage", "extra"]
+    model_name = llm["model"].rsplit("/", 1)[-1]
+    if (llm.get("provider") == PROVIDER_DEEPSEEK
+            or infer_provider(model_name, llm.get("base_url")) == PROVIDER_DEEPSEEK):
+        # DeepSeek experiments must work even after the local SSH proxy disappears.
+        env = {key: value for key, value in env.items()
+               if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}}
     if not dry_run:
         (runtime / "config.yaml").write_text(yaml.safe_dump(frozen, allow_unicode=True), encoding="utf-8")
     # Catch literal credentials accidentally put in a custom command or URL.

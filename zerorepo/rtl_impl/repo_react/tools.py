@@ -725,13 +725,28 @@ class RepoReActTools:
         except ValueError:
             return False
 
+    def _read_path_allowed(self, path: Path) -> bool:
+        from zerorepo.rtl_impl.reference_isolation import enabled
+
+        if not enabled():
+            return any(self._is_under(path, root) for root in self._allowed_read_roots())
+        inp = self.state.input
+        if inp.rtl_root and self._is_under(path, inp.rtl_root):
+            return path.suffix.lower() in {".v", ".sv", ".vh", ".svh"}
+        declared = [inp.spec_source_path, *inp.spec_paths, *inp.stage_artifacts.values()]
+        if any(raw and path == Path(raw).resolve() for raw in declared):
+            return True
+        if path.parent == inp.debug_workdir.resolve():
+            return path.name in {"trace_report.json", "repair_journal.json", "contract.json", "merge_report.json"}
+        return False
+
     def _resolve_read_path(self, raw_path: str | None) -> Path | None:
         if not raw_path:
             return None
         path = Path(raw_path).expanduser()
         if path.is_absolute():
             resolved = path.resolve()
-            if any(self._is_under(resolved, root) for root in self._allowed_read_roots()):
+            if self._read_path_allowed(resolved):
                 return resolved
             return None
         candidates = [
@@ -745,10 +760,10 @@ class RepoReActTools:
             if candidate is None:
                 continue
             resolved = candidate.resolve()
-            if resolved.exists() and any(self._is_under(resolved, root) for root in self._allowed_read_roots()):
+            if resolved.exists() and self._read_path_allowed(resolved):
                 return resolved
         fallback = (self.state.input.debug_workdir / path).resolve()
-        if any(self._is_under(fallback, root) for root in self._allowed_read_roots()):
+        if self._read_path_allowed(fallback):
             return fallback
         return None
 
@@ -819,7 +834,7 @@ class RepoReActTools:
 
         tb_path = inp.debug_workdir / "tb.sv"
         tb_available = False
-        if tb_path.is_file():
+        if self._read_path_allowed(tb_path.resolve()) and tb_path.is_file():
             try:
                 tb_text = tb_path.read_text(encoding="utf-8", errors="replace")
                 tb_available = True
@@ -1510,6 +1525,8 @@ class RepoReActTools:
                         continue
                     if any(part in {".git", "__pycache__", "obj_dir"} for part in rel.parts):
                         continue
+                    if not self._read_path_allowed(item.resolve()):
+                        continue
                     entries.append(("/" if item.is_dir() else "") + str(rel))
                     if len(entries) >= 200:
                         entries.append("...<snip>...")
@@ -1662,7 +1679,7 @@ class RepoReActTools:
         results: list[dict[str, Any]] = []
         for file_path in files:
             resolved = file_path.resolve()
-            if resolved in seen or not resolved.is_file():
+            if resolved in seen or not resolved.is_file() or not self._read_path_allowed(resolved):
                 continue
             seen.add(resolved)
             if any(part in {".git", "__pycache__", "obj_dir", "snapshots"} for part in resolved.parts):
@@ -1796,7 +1813,7 @@ class RepoReActTools:
             "code_interface": [],
             "artifact_paths": {},
         }
-        if root is None:
+        if root is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", module_name):
             return result
 
         compact_marker = root / 'plan/state/planning_version.json'
@@ -2448,7 +2465,7 @@ class RepoReActTools:
         module_re = re.compile(rf"\bmodule\s+(?:automatic\s+)?{re.escape(module_name)}\b")
         for candidate in candidates:
             resolved = candidate.resolve()
-            if resolved in checked or not resolved.is_file():
+            if resolved in checked or not resolved.is_file() or not self._read_path_allowed(resolved):
                 continue
             checked.add(resolved)
             try:
@@ -2463,7 +2480,7 @@ class RepoReActTools:
                 path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in {".v", ".sv"}
             ):
                 resolved = candidate.resolve()
-                if resolved in checked:
+                if resolved in checked or not self._read_path_allowed(resolved):
                     continue
                 checked.add(resolved)
                 try:
@@ -2821,6 +2838,8 @@ class RepoReActTools:
     ) -> dict[str, Any]:
         kg = self.state.kg_service
         candidate_overlay = bool(self.state.evidence_revision.get('candidate_id'))
+        if query_type == "signal_drivers" and not signal_name:
+            return {"status": "error", "query_type": query_type, "error": "signal_name is required for signal_drivers"}
         if not candidate_overlay and (kg is None or not getattr(kg, "is_enabled", lambda: False)()):
             return {"status": "kg_unavailable", "query_type": query_type}
         try:
@@ -2837,8 +2856,6 @@ class RepoReActTools:
                     limit=100,
                 )
             else:
-                if not signal_name:
-                    return {"status": "error", "error": "signal_name is required for signal_drivers"}
                 result = kg.query(
                     kg_templates.GET_SIGNAL_DEBUG_CONTEXT,
                     {"module_name": module_name, "signal_name": signal_name},
@@ -2848,6 +2865,12 @@ class RepoReActTools:
             index = self._structure_index()
             if isinstance(result, list):
                 result = {'rows': result}
+            if query_type == "instance_connections" and instance_name:
+                rows = result.get("rows", [])
+                matching_rows = [row for row in rows if row.get("instance_name") == instance_name]
+                if len(matching_rows) != len(rows):
+                    result = {**result, "rows": matching_rows, "row_count": len(matching_rows)}
+                    result.pop("summary", None)
             for row in result.get('rows', []):
                 parent = row.get('parent_module') or module_name
                 instance = row.get('instance_name')
@@ -2863,6 +2886,10 @@ class RepoReActTools:
                         row['normalized_connections'] = index.connections(parent, declaration)
                         row['resolution_status'] = declaration['resolution_status']
             return {"status": "ok", "query_type": query_type, "result": result,
+                    "scope": {key: value for key, value in (
+                        ("module_name", module_name), ("instance_name", instance_name if query_type == "instance_connections" else None),
+                        ("signal_name", signal_name if query_type == "signal_drivers" else None),
+                    ) if value},
                     "structure_revision": index.revision, "diagnostics": index.diagnostics,
                     "structure_source": "candidate_overlay" if candidate_overlay else "accepted_kg"}
         except Exception as exc:  # noqa: BLE001

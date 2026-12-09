@@ -323,6 +323,7 @@ class PlannerLLMClient:
                           reasoning_timeout_seconds=600, retry_first_content_timeout=False,
                           retry_idle_timeout=False)
         values.update(self.request_policy.get("stages", {}).get(stage, {}))
+        values.pop("retry_reasoning_timeout_once", None)  # Stage5 owns the logical retry.
         output_root = output_root if output_root is not None else self.output_root
         values.update(stage=stage, module=module, repair_attempt=attempt,
                       draft_root=ArtifactLayout(output_root).traces(stage).parent if output_root is not None else None)

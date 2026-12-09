@@ -46,7 +46,7 @@ def external_interfaces(context: dict) -> list[dict]:
 
 
 def syntax_checker(rtl_path: str, top_module=None, include_dirs=None, support_files=None):
-    from .realbench import simulate
+    from .realbench import public_evaluation, simulate
     descriptor = os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR")
     if not descriptor:
         raise ValueError("Module elaboration requires the experiment verification descriptor")
@@ -68,8 +68,12 @@ def syntax_checker(rtl_path: str, top_module=None, include_dirs=None, support_fi
     # Canonical macro headers are staged by simulate; identical copies are accepted.
     result = simulate(desc, generated, directory / "check", lint_top=top_module or desc["top_module"])
     output = read_json(directory / "check/compile_output.json", {})
-    return result["status"] == "pass", json.dumps({"stdout": output.get("stdout", ""),
-        "stderr": output.get("stderr", result.get("message", ""))}, ensure_ascii=False)
+    passed = result["status"] == "pass"
+    if passed:
+        diagnostic = "%Warning: Private elaboration emitted warnings" if "%Warning" in output.get("stderr", "") else ""
+    else:
+        diagnostic = public_evaluation(result, directory / "check")["message"]
+    return passed, json.dumps({"stdout": "", "stderr": diagnostic}, ensure_ascii=False)
 
 
 @contextmanager

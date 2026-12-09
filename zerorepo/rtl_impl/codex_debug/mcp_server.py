@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+import socket
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -113,7 +114,11 @@ async def read_module_semantics(
 
 
 @mcp.tool(
-    description="Query the task-scoped RTL KG through fixed templates for interfaces, hierarchy, connections, or signal drivers.",
+    description=(
+        "Read a bounded RTL graph summary. Use module_interface for ports and parameters, "
+        "module_instances for hierarchy, instance_connections with an instance_name for one instance's wiring, "
+        "or signal_drivers with a signal_name for driver locations. Use read_debug_evidence to expand the result."
+    ),
     annotations=READ_ONLY,
     structured_output=True,
 )
@@ -257,12 +262,27 @@ async def get_debug_status() -> dict[str, Any]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the ZeroRepo RTL Debug MCP server over stdio.")
     parser.add_argument('--bridge',action='store_true')
+    parser.add_argument("--listener-fd", type=int)
+    parser.add_argument("--ready-fd", type=int)
     parser.add_argument(
         "--run-descriptor",
         default=os.environ.get("ZEROREPO_CODEX_DEBUG_RUN_DESCRIPTOR", ""),
         help="Private CodexDebugRunDescriptor JSON path.",
     )
     return parser.parse_args(argv)
+
+
+def _attach_local_client(listener_fd: int, ready_fd: int) -> None:
+    # The parent starts Codex only after this process has loaded the repair session.
+    with socket.socket(fileno=listener_fd) as listener:
+        try:
+            os.write(ready_fd, b"1")
+        finally:
+            os.close(ready_fd)
+        connection, _ = listener.accept()
+        with connection:
+            os.dup2(connection.fileno(), sys.stdin.fileno())
+            os.dup2(connection.fileno(), sys.stdout.fileno())
 
 
 async def _run_stdio() -> None:
@@ -331,6 +351,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         session = CodexDebugSession.from_descriptor_path(descriptor_path)
         configure_session(session)
+        if args.listener_fd is not None or args.ready_fd is not None:
+            if args.listener_fd is None or args.ready_fd is None:
+                raise ValueError("Local MCP startup requires both listener and readiness descriptors")
+            _attach_local_client(args.listener_fd, args.ready_fd)
         asyncio.run(_run_stdio())
         return 0
     except Exception as exc:  # noqa: BLE001

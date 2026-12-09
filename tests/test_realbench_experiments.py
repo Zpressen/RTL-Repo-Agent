@@ -1,4 +1,5 @@
 """Module experiments: no model calls, including real worker and verifier processes."""
+from collections import Counter
 from copy import deepcopy
 import json
 import os
@@ -15,6 +16,48 @@ from zerorepo.experiments.common import ROOT, SCRIPT, atomic_json, read_json, tr
 from zerorepo.experiments.config import discover_tasks, load_config, preflight
 from zerorepo.experiments.realbench import snapshot, simulate, calibrate, parse_simulation, validate_snapshot, select_tasks, interfaces
 from zerorepo.experiments.verification import verify
+
+
+def test_preprocessed_interface_is_complete_and_rejects_changed_ports(tmp_path):
+    from zerorepo.experiments.realbench import interface_ports
+    from zerorepo.rtl_impl.module_planner.utils.compiler_check import compiler_binary
+
+    (tmp_path / 'pins.vh').write_text('`define WIDTH 4\n')
+    (tmp_path / 'original.sv').write_text(
+        '`include "pins.vh"\nmodule dut(a, y); input [`WIDTH-1:0] a; output y; assign y = |a; endmodule\n')
+    candidate = tmp_path / 'candidate.sv'
+    candidate.write_text('module dut(input [3:0] a, output y); assign y = |a; endmodule\n')
+    verilator = compiler_binary()
+    expected = interface_ports(verilator, tmp_path, ['original.sv'], 'dut')
+    assert set(expected) == {'a', 'y'}
+    assert interface_ports(verilator, tmp_path, [candidate.name], 'dut') == expected
+    candidate.write_text('module dut(input [2:0] a, output y); assign y = |a; endmodule\n')
+    assert interface_ports(verilator, tmp_path, [candidate.name], 'dut') != expected
+
+
+@pytest.mark.parametrize('source_error', [False, True])
+def test_interface_preprocessing_retries_warning_exit_only(tmp_path, monkeypatch, source_error):
+    from zerorepo.experiments.realbench import interface_ports
+
+    calls = []
+
+    def preprocess(argv, **kwargs):
+        calls.append(argv)
+        if '-Wno-fatal' in argv:
+            return subprocess.CompletedProcess(argv, 0, 'module dut(input a, output y); endmodule\n', '')
+        diagnostics = '%Warning-REDEFMACRO: BD_EMPTY was redefined\n%Error: Exiting due to 1 warning(s)\n'
+        if source_error:
+            diagnostics += '%Error: Define or directive not defined\n'
+        return subprocess.CompletedProcess(argv, 1, '', diagnostics)
+
+    monkeypatch.setattr(subprocess, 'run', preprocess)
+    if source_error:
+        with pytest.raises(ValueError, match='Define or directive not defined'):
+            interface_ports('verilator', tmp_path, ['dut.v'], 'dut')
+        assert len(calls) == 1
+    else:
+        assert set(interface_ports('verilator', tmp_path, ['dut.v'], 'dut')) == {'a', 'y'}
+        assert len(calls) == 2 and '-Wno-fatal' not in calls[0] and '-Wno-fatal' in calls[1]
 
 
 FAKE_VERILATOR = r'''import pathlib, sys, time
@@ -189,13 +232,14 @@ def test_group_expansion_dry_run_and_duplicate_selection(module_case,capsys):
                  '--config',str(c['config']),'--output-root',str(c['output']),'--dry-run','--json'])==0
     report=json.loads(capsys.readouterr().out)
     assert report['task_order']==['dut','other'] and report['total']==6
-    assert report['maximum_total_concurrency']==2
+    assert report['maximum_total_concurrency']==1 and report['module_attempt_limit']==3
     assert [r['task'] for r in report['runs']]==['dut']*3+['other']*3
     assert not c['output'].exists()
     assert main(['run','--benchmark','realbench','--dataset',str(c['dataset']), '--tasks','module:dut',
                  '--agents','fake','--config',str(c['config']),'--output-root',str(c['output']),'--dry-run','--json'])==0
     report=json.loads(capsys.readouterr().out)
-    assert report['task_order'] is None and report['total']==1
+    assert report['task_order'] is None and report['total']==5
+    assert report['module_attempt_limit']==5 and report['stop_after_first_pass']
 
 
 def test_nonmutating_dry_run_and_default_global_limit(module_case,capsys):
@@ -208,6 +252,11 @@ def test_nonmutating_dry_run_and_default_global_limit(module_case,capsys):
     assert report['benchmark']=='realbench'
     assert not c['output'].exists()
     assert before==tree_fingerprint(c['dataset'])
+    assert main(['run','--benchmark','realbench','--dataset',str(c['dataset']), '--tasks','all',
+                 '--agents','fake','--config',str(c['config']),'--repeats','6',
+                 '--output-root',str(c['output']),'--dry-run'])==2
+    assert '--repeats must be <= 5' in capsys.readouterr().err
+    assert not c['output'].exists()
 
 
 def test_blocked_unstarted_runs_resume_without_new_attempts(module_case):
@@ -331,52 +380,106 @@ def test_scheduler_global_limit_repair_and_independent_final_check(module_case):
         active+=1 if item['event']=='start' else -1;peak=max(peak,active)
     assert peak==2 and active==0
     states=[read_json(Path(r['directory'])/'experiment.json') for r in manifest['runs']]
-    for state in states:
+    assert Counter(s['execution_status'] for s in states)=={'completed':2,'skipped':2}
+    for state in (s for s in states if s['execution_status']=='completed'):
         assert state['initial_evaluation_status']=='fail'
         assert state['evaluation_status']=='pass'
         assert state['verification_calls']==2
         assert Path(state['evaluation_file']).is_file()
         assert state['benchmark']=='realbench' and state['family']=='aes'
+    for state in (s for s in states if s['execution_status']=='skipped'):
+        assert state.get('started_at') is None and state['evaluation_status']=='not_run'
+    assert main(['watch','--batch',str(batch),'--interval','.05'])==0
     original=Path(manifest['runs'][0]['directory'])
     fingerprint=tree_fingerprint(original)
     assert main(['retry','--batch',str(batch)])==0
     assert fingerprint==tree_fingerprint(original)
 
 
-def test_group_waits_for_all_repeats_and_retry_keeps_order(module_case):
+def test_module_attempts_are_serial_and_agent_passes_are_independent(module_case):
     c=module_case
+    config=yaml.safe_load(c['config'].read_text())
+    config['experiments']['agents']['second']=deepcopy(config['experiments']['agents']['fake'])
+    c['config'].write_text(yaml.safe_dump(config))
+    agent=c['root']/'agent.py'
+    agent.write_text('''import sys
+from pathlib import Path
+rtl, spec, _ = map(Path, sys.argv[1:4])
+attempt = rtl.parents[2].name
+agent = rtl.parents[5].name
+name = spec.stem
+fault = agent == 'fake' and name == 'dut' and attempt == 'run_001'
+fault = fault or (agent == 'second' and name == 'other')
+(rtl / (name + '.v')).write_text(f'module {name}(input a,output y); assign y=a; endmodule' + (' //FAULT' if fault else ''))
+''')
     assert main(['run','--benchmark','realbench','--dataset',str(c['dataset']), '--tasks','aes',
-                 '--agents','fake','--repeats','2','--concurrency-per-task','2','--max-active-runs','4',
-                 '--config',str(c['config']),'--output-root',str(c['output']),'--poll-interval','.05'])==0
+                 '--agents','fake','second','--concurrency-per-task','4','--max-active-runs','4',
+                 '--config',str(c['config']),'--output-root',str(c['output']),'--poll-interval','.05'])==1
     batch=next((c['output']/'_batches').iterdir())
     manifest=read_json(batch/'manifest.json')
-    assert manifest['task_order']==['dut','other']
-    events=list(map(json.loads,(c['root']/'events.jsonl').read_text().splitlines()))
-    first_end=max(e['time'] for e in events if e['task']=='dut' and e['event']=='end')
-    second_start=min(e['time'] for e in events if e['task']=='other' and e['event']=='start')
-    assert first_end < second_start
-    first_states=[read_json(Path(r['directory'])/'experiment.json') for r in manifest['runs'] if r['task']=='dut']
-    second_states=[read_json(Path(r['directory'])/'experiment.json') for r in manifest['runs'] if r['task']=='other']
-    assert max(s['ended_at'] for s in first_states) <= min(s['started_at'] for s in second_states)
-    # The first module's repeats overlap, but the second module cannot consume
-    # spare global slots until the first module's final verifications finish.
-    starts=[e['time'] for e in events if e['task']=='dut' and e['event']=='start']
-    ends=[e['time'] for e in events if e['task']=='dut' and e['event']=='end']
-    assert max(starts)<min(ends)
-    selected=[r for r in manifest['runs'] if r['repeat']==1]
-    for record in selected:
-        path=Path(record['directory'])/'experiment.json'
-        state=read_json(path);state['evaluation_status']='fail';atomic_json(path,state)
-    assert main(['retry','--batch',str(batch)])==0
-    updated=read_json(batch/'manifest.json')
-    assert updated['task_order']==['dut','other'] and updated['max_active_runs']==4
-    retried=[read_json(Path(r['directory'])/'experiment.json') for r in updated['runs'] if r['repeat']==1]
-    assert all(s['attempt']==2 and s['evaluation_status']=='pass' for s in retried)
-    assert retried[0]['ended_at'] <= retried[1]['started_at']
+    assert manifest['task_order']==['dut','other'] and manifest['module_attempt_limit']==5
+    summary=read_json(batch/'summary.json')
+    outcomes={(r['task'],r['agent']):r for r in summary['module_results']}
+    assert {key:(r['status'],r['attempts_started']) for key,r in outcomes.items()}=={
+        ('dut','fake'):('pass',2),('dut','second'):('pass',1),
+        ('other','fake'):('pass',1),('other','second'):('fail',5),
+    }
+    started=[s for s in summary['runs'] if s.get('started_at') is not None]
+    assert max(s['ended_at'] for s in started if s['task']=='dut') <= min(s['started_at'] for s in started if s['task']=='other')
+    for key in outcomes:
+        attempts=[s for s in started if (s['task'],s['agent'])==key]
+        assert all(a['ended_at'] <= b['started_at'] for a,b in zip(attempts,attempts[1:]))
+    assert summary['execution_counts']=={'completed':9,'skipped':11}
+    assert main(['retry','--batch',str(batch)])==2
+    assert read_json(batch/'manifest.json')==manifest
+
+
+@pytest.mark.parametrize("parallelism", [1, 5])
+def test_round_robin_attempts_every_module_before_retrying_failures(module_case, capsys, parallelism):
+    c = module_case
+    (c['root'] / 'agent.py').write_text('''import sys
+import time
+from pathlib import Path
+rtl, spec, _ = map(Path, sys.argv[1:4])
+name = spec.stem
+if name == 'dut':
+    time.sleep(1)
+fault = ' //FAULT' if name == 'other' and rtl.parents[2].name == 'run_001' else ''
+(rtl / (name + '.v')).write_text(f'module {name}(input a, output y); assign y=a; endmodule' + fault)
+''')
+    command = [
+        '--benchmark', 'realbench', '--dataset', str(c['dataset']),
+        '--tasks', 'module:other', 'module:dut', '--agents', 'fake', '--repeats', '3',
+        '--round-robin', '--max-active-runs', str(parallelism),
+        '--config', str(c['config']), '--output-root', str(c['output']),
+        '--poll-interval', '.05',
+    ]
+    assert main(['run', *command, '--dry-run', '--json']) == 0
+    preview = json.loads(capsys.readouterr().out)
+    expected = ['other--fake--001', 'dut--fake--001', 'other--fake--002',
+                'dut--fake--002', 'other--fake--003', 'dut--fake--003']
+    assert preview['round_robin'] and preview['maximum_total_concurrency'] == min(parallelism, 2)
+    assert [r['run_id'] for r in preview['runs']] == expected
+
+    assert main(['run', *command]) == 0
+    batch = next((c['output'] / '_batches').iterdir())
+    manifest = read_json(batch / 'manifest.json')
+    assert manifest['round_robin'] and manifest['task_order'] == ['other', 'dut']
+    summary = read_json(batch / 'summary.json')
+    started = sorted((r for r in summary['runs'] if r.get('started_at')), key=lambda r: r['started_at'])
+    assert [r['run_id'] for r in started] == expected[:3]
+    assert [r['evaluation_status'] for r in started] == ['fail', 'pass', 'pass']
+    first, second, retry = started
+    if parallelism == 1:
+        assert first['ended_at'] <= second['started_at']
+    else:
+        assert second['started_at'] < first['ended_at']
+    assert max(first['ended_at'], second['ended_at']) <= retry['started_at']
+    assert summary['execution_counts'] == {'completed': 3, 'skipped': 3}
 
 
 @pytest.mark.parametrize('exhaust_budget',[False,True,'pass','final_fail'])
-def test_builtin_adapters_execute_fake_agents_and_repair(module_case,monkeypatch,exhaust_budget):
+def test_builtin_adapters_execute_fake_agents_and_repair(module_case,exhaust_budget):
     """Exercise the actual argv/stdin/env paths without invoking any model CLI."""
     c=module_case
     wrapper=c['root']/'fake_native_agent'
@@ -412,20 +515,19 @@ rtl.mkdir(parents=True,exist_ok=True)
 text='module '+name+'(input a,output y);assign y=a;endmodule\\n'
 target=rtl/(name+'.v')
 verify=[REAL_PYTHON,str(attempt/'input/verify.py'),str(rtl)]
-if os.environ.get('TEST_RTL_EXHAUST'):
-    child=attempt/'delayed_child.py'
-    child.write_text('import time;from pathlib import Path;time.sleep(60);Path('+repr(str(attempt/'child_survived'))+').touch()')
-    process=subprocess.Popen([REAL_PYTHON,str(child)],start_new_session=True)
-    (attempt/'child_pid').write_text(str(process.pid))
-    if os.environ['TEST_RTL_EXHAUST']=='final_fail':
+if EXHAUST_MODE:
+    child=workspace/'delayed_child.py'
+    child.write_text('import time;from pathlib import Path;time.sleep(60);Path('+repr(str(workspace/'child_survived'))+').touch()')
+    subprocess.Popen([REAL_PYTHON,str(child)],start_new_session=True)
+    if EXHAUST_MODE=='final_fail':
         target.write_text(text+'//FAULT 0')
         subprocess.run(verify)
         target.write_text(text+'//FAULT 1')
         raise SystemExit(0)
     for i in range(20):
-        target.write_text(text+('//last permitted pass' if os.environ['TEST_RTL_EXHAUST']=='pass' and i==1 else '//FAULT '+str(i)))
+        target.write_text(text+('//last permitted pass' if EXHAUST_MODE=='pass' and i==1 else '//FAULT '+str(i)))
         subprocess.run(verify)
-    (attempt/'agent_survived').touch()
+    (workspace/'agent_survived').touch()
     time.sleep(60)
     raise SystemExit(0)
 target.write_text(text+'//FAULT')
@@ -433,7 +535,8 @@ assert subprocess.run(verify).returncode==1
 target.write_text(text)
 assert subprocess.run(verify).returncode==0
 print(json.dumps({'type':'result','subtype':'success','result':'修复轮数: 1'}))
-'''.replace('REAL_PYTHON',repr(sys.executable)))
+'''.replace('REAL_PYTHON',repr(sys.executable)).replace(
+        'EXHAUST_MODE',repr(exhaust_budget if isinstance(exhaust_budget,str) else ('1' if exhaust_budget else ''))))
     wrapper.chmod(0o755)
     raw=yaml.safe_load(c['config'].read_text())
     raw['experiments']['python']=str(wrapper)
@@ -441,7 +544,6 @@ print(json.dumps({'type':'result','subtype':'success','result':'修复轮数: 1'
     c['config'].write_text(yaml.safe_dump(raw))
     if exhaust_budget:
         from zerorepo.experiments.runner import create_batch,schedule
-        monkeypatch.setenv('TEST_RTL_EXHAUST',exhaust_budget if isinstance(exhaust_budget,str) else '1')
         config=load_config(c['config'])
         tasks={'dut':c['tasks']['dut']};agents=['codex'] if isinstance(exhaust_budget,str) else ['zerorepo','codex','claude_code']
         report=preflight(config,tasks,agents)
@@ -467,15 +569,23 @@ print(json.dumps({'type':'result','subtype':'success','result':'修复轮数: 1'
     for record in records:
         directory=Path(record['directory'])
         state=read_json(directory/'experiment.json')
+        if record['repeat'] > 1:
+            assert state['execution_status']=='skipped' and state.get('started_at') is None
+            continue
         if exhaust_budget:
-            from zerorepo.experiments.common import process_identity,is_alive
             assert state['execution_status']==('completed' if exhaust_budget=='pass' else 'repair_budget_exhausted'), state['reason']
             assert state['stop_reason']=='repair_budget_exhausted'
             assert state['evaluation_status']==('pass' if exhaust_budget=='pass' else 'fail')
             assert state['candidate_submissions']==2 and state['repair_rounds_used']==1
-            assert not (directory/'agent_survived').exists()
-            child=process_identity(int((directory/'child_pid').read_text()))
-            assert not is_alive(child)
+            assert not (directory/'workspace/agent_survived').exists()
+            child = directory/'workspace/delayed_child.py'
+            assert child.is_file()
+            for argv in Path('/proc').glob('[0-9]*/cmdline'):
+                try:
+                    active = os.fsencode(child) in argv.read_bytes().split(b'\0')
+                except OSError:
+                    continue
+                assert not active, f'Verification budget left a live agent child: {argv}'
             assert ('//last permitted pass' if exhaust_budget=='pass' else '//FAULT 1') in (directory/'verification/final/rtl/dut.v').read_text()
             assert read_json(Path(state['evaluation_file']))['failure_kind']==(None if exhaust_budget=='pass' else 'function')
             continue
@@ -494,6 +604,34 @@ def test_scoped_syntax_fixed_dependencies(module_case,monkeypatch):
     passed,output=syntax_checker(str(c['generated']/'dut.v'),top_module='dut',support_files=[])
     assert passed
     assert '%Warning' in json.loads(output)['stderr']
+
+
+def test_submission_cannot_read_reference_through_hdl(module_case):
+    c = module_case
+    target = c['generated'] / 'dut.v'
+    original = target.read_text()
+    probes = [
+        f'`include "{c["desc"]["oracle_snapshot"]}/dut_ref.sv"\n{original}',
+        '`include "dut_ref.sv"\n' + original,
+        original.replace('assign y=a;', 'initial $readmemh("dut_ref.sv", mem); assign y=a;'),
+    ]
+    for index, source in enumerate(probes):
+        target.write_text(source)
+        result = simulate(c['desc'], c['generated'], c['root'] / f'probe-{index}')
+        assert result['failure_kind'] == 'submission'
+        assert not (c['root'] / f'probe-{index}' / 'compile.log').exists()
+
+
+def test_private_compile_diagnostics_are_only_for_submitted_sources(tmp_path):
+    from zerorepo.experiments.realbench import public_evaluation
+
+    atomic_json(tmp_path / 'source_manifest.json', {'generated_files': ['dut.v']})
+    result = public_evaluation({'status': 'fail', 'failure_kind': 'compile', 'message': (
+        '%Error: dut.v:5:7: Missing semicolon\n'
+        '%Error: dut_ref.sv:12:3: private implementation\n'
+        '  12 | assign private_signal = secret;\n'
+    )}, tmp_path)
+    assert result['message'] == '%Error: dut.v:5:7: Missing semicolon'
 
 
 def test_stage2_preserves_target_and_excludes_external_generation(module_case):
@@ -591,6 +729,7 @@ else:
     c['config'].write_text(yaml.safe_dump(raw));config=load_config(c['config'])
     report={'agents':{'zerorepo':{'errors':[]}},'tasks':{'dut':{'errors':[]}},'toolchain_bin':str(c['tools'])}
     batch,_=create_batch(c['config'],config,{'dut':c['tasks']['dut']},['zerorepo'],1,1,c['output'],report,.05,100,None)
+    legacy=read_json(batch/'manifest.json'); legacy.pop('module_attempt_limit'); atomic_json(batch/'manifest.json',legacy)
     record=read_json(batch/'manifest.json')['runs'][0];old=Path(record['directory'])
     (old/'workspace/plan').mkdir();(old/'workspace/plan/sentinel').write_text('old planning')
     state=read_json(old/'experiment.json');state.update(execution_status='interrupted',started_at=1)
@@ -640,7 +779,7 @@ if not (len(sys.argv)>1 and sys.argv[1]=='exec'):
     os.execv(PYTHON,[PYTHON,*sys.argv[1:]])
 attempt=Path.cwd().parent
 rtl=Path.cwd()/'rtl'
-marker=attempt/'continue_marker'
+marker=Path.cwd()/'continue_marker'
 prompt=sys.stdin.read()
 if marker.exists():
     assert 'resume' in sys.argv and sys.argv[sys.argv.index('resume')+1]=='11111111-1111-4111-8111-111111111111'
@@ -651,9 +790,9 @@ else:
     assert 'resume' not in sys.argv
     name='other'
 (rtl/(name+'.v')).write_text('module '+name+'(input a,output y);assign y=a;endmodule')
-with open(EVENTS,'a') as stream:stream.write(name+'\\n')
+with open('continue_events','a') as stream:stream.write(name+'\\n')
 print(json.dumps({'type':'turn.completed','usage':{'input_tokens':100,'cached_input_tokens':80,'output_tokens':20}}))
-'''.replace('PYTHON',repr(sys.executable)).replace('EVENTS',repr(str(c['root']/'continue_events'))))
+'''.replace('PYTHON',repr(sys.executable)))
     wrapper.chmod(0o755)
     raw=yaml.safe_load(c['config'].read_text());raw['experiments']['python']=str(wrapper)
     raw['experiments']['agents']['codex']={'binary':str(wrapper)}
@@ -662,7 +801,8 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':100,'cached_in
             'tasks':{n:{'errors':[]} for n in c['tasks']},'toolchain_bin':str(c['tools'])}
     batch,_=create_batch(c['config'],config,c['tasks'],['codex'],3,2,c['output'],report,.05,100,None,
                          max_active_runs=2,task_order=['dut','other'])
-    manifest=read_json(batch/'manifest.json');finished={};interrupted=None
+    manifest=read_json(batch/'manifest.json'); manifest.pop('module_attempt_limit'); atomic_json(batch/'manifest.json',manifest)
+    finished={};interrupted=None
     for r in manifest['runs']:
         d=Path(r['directory']);state=read_json(d/'experiment.json')
         if r['task']=='dut' and r['repeat']<3 or r['task']=='other' and r['repeat']==3:
@@ -677,7 +817,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':100,'cached_in
                 lambda source,output:verify(Path(state['final_task_descriptor']),source,output))
             session=d/'runtime/codex_home/sessions/saved.jsonl';session.parent.mkdir(parents=True)
             session.write_text(json.dumps({'type':'session_meta','payload':{'id':'11111111-1111-4111-8111-111111111111','cwd':str(d/'workspace')}})+'\n')
-            (d/'continue_marker').touch();(d/'logs/stdout.log').write_text('old interrupted output\n')
+            (d/'workspace/continue_marker').touch();(d/'logs/stdout.log').write_text('old interrupted output\n')
             state.update(execution_status='interrupted',started_at=time.time()-1000,duration_seconds=10,
                          phase='agent',heartbeat_at=time.time(),repair_rounds_used=0)
             atomic_json(d/'experiment.json',state)
@@ -697,9 +837,162 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':100,'cached_in
     assert current['evaluation_status']=='pass' and current['candidate_submissions']==2
     assert current['repair_rounds_used']==1 and current['duration_seconds']<100
     assert 'old interrupted output' in (interrupted/'logs/stdout.log').read_text()
-    assert (c['root']/'continue_events').read_text().splitlines()==['dut','other','other']
+    assert [p.read_text().strip() for r in manifest['runs']
+            if (p:=Path(r['directory'])/'workspace/continue_events').is_file()]==['dut','other','other']
     assert main(['resume','--batch',str(batch)])==0
-    assert (c['root']/'continue_events').read_text().splitlines()==['dut','other','other']
+    assert [p.read_text().strip() for r in manifest['runs']
+            if (p:=Path(r['directory'])/'workspace/continue_events').is_file()]==['dut','other','other']
+
+
+def test_codex_connection_progress_resets_retries_without_a_wall_clock_limit(monkeypatch):
+    from zerorepo.experiments import native_codex
+
+    monkeypatch.setattr(native_codex.time, 'time', lambda: 12.0)
+    connection = native_codex.ModelConnection()
+    reconnect = json.dumps({'type': 'error', 'message': 'Reconnecting... waiting for network'})
+    for _ in range(native_codex.MODEL_CONNECTION_RETRY_LIMIT - 1):
+        connection.observe_stdout(reconnect)
+    assert connection.snapshot() == (0.0, None)
+
+    connection.observe_relay('response', None)
+    connection.observe_stdout(json.dumps({'type': 'item.updated', 'item': {'type': 'reasoning'}}))
+    monkeypatch.setattr(native_codex.time, 'time', lambda: 1800.0)
+    assert connection.snapshot() == (12.0, None)
+
+    for _ in range(native_codex.MODEL_CONNECTION_RETRY_LIMIT - 1):
+        connection.observe_stdout(reconnect)
+    assert connection.snapshot() == (12.0, None)
+    connection.observe_stdout(reconnect)
+    progress, failure = connection.snapshot()
+    assert progress == 12.0 and failure['consecutive_failures'] == native_codex.MODEL_CONNECTION_RETRY_LIMIT
+
+
+@pytest.mark.parametrize('initial_status,kind,failures', [
+    (None, 'local_proxy_unreachable', 3),
+    (401, 'upstream_auth_failed', 1),
+    (503, 'upstream_unavailable', 3),
+])
+def test_codex_connection_failure_pauses_and_resumes_same_batch(module_case, initial_status, kind, failures):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from zerorepo.rtl_impl.codex_debug.provider_bridge import BASE_URL
+
+    class Upstream(BaseHTTPRequestHandler):
+        status = initial_status
+        requests = []
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            self.requests.append((self.path, self.headers['Authorization'], body['model']))
+            self.send_response(self.status)
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        def log_message(self, *_args):
+            pass
+
+    c = module_case
+    wrapper = c['root'] / 'fake_codex_connection'
+    wrapper.write_text('#!' + sys.executable + '''
+import json, os, sys, time, tomllib, urllib.request, uuid
+from pathlib import Path
+
+if '--version' in sys.argv:
+    print('Codex connection fixture')
+    raise SystemExit(0)
+if '--help' in sys.argv:
+    print('--ignore-user-config')
+    raise SystemExit(0)
+
+sys.stdin.read()
+home = Path(os.environ['CODEX_HOME'])
+settings = tomllib.loads((home / 'config.toml').read_text())
+provider = settings['model_providers']['zerorepo_llm']
+address = provider['base_url']
+prefix = 'model_providers.zerorepo_llm.base_url='
+assert address == LOCAL_URL
+assert [arg for arg in sys.argv if arg.startswith(prefix)] == [prefix + json.dumps(address)]
+assert 'host-model-credential' not in str(os.environ) + str(sys.argv) + (home / 'config.toml').read_text()
+assert 'RTL_EXPERIMENT_BASE_URL' not in os.environ and not (home.parent / 'config.yaml').exists()
+runtimes = home / 'sessions'
+runtimes.mkdir(exist_ok=True)
+session = runtimes / 'test.jsonl'
+resumed = 'resume' in sys.argv
+if resumed:
+    thread = sys.argv[sys.argv.index('resume') + 1]
+    assert json.loads(session.read_text())['payload']['id'] == thread
+else:
+    thread = str(uuid.uuid4())
+    session.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': thread, 'cwd': str(Path.cwd())}}) + '\\n')
+print(json.dumps({'type': 'thread.started', 'thread_id': thread}), flush=True)
+print(json.dumps({'type': 'turn.started'}), flush=True)
+request = urllib.request.Request(address + '/responses', method='POST',
+    data=json.dumps({'model': settings['model'], 'tools': []}).encode(),
+    headers={'Authorization': 'Bearer ' + os.environ[provider['env_key']]})
+for _ in range(3):
+    try:
+        if OFFLINE_FIRST and not resumed:
+            raise ConnectionError
+        with urllib.request.urlopen(request, timeout=3) as response:
+            assert response.status == 200
+        break
+    except OSError:
+        print(json.dumps({'type': 'error', 'message': 'Reconnecting... waiting for network'}), flush=True)
+else:
+    time.sleep(20)
+    raise SystemExit(1)
+
+context = next(Path.cwd().parent.glob('input/rtl_dataset/*/task_context.json'))
+name = json.loads(context.read_text())['top_module']
+(Path('rtl') / (name + '.v')).write_text(f'module {name}(input a, output y); assign y=a; endmodule')
+print(json.dumps({'type': 'turn.completed'}), flush=True)
+'''.replace('LOCAL_URL', repr(BASE_URL)).replace('OFFLINE_FIRST', repr(initial_status is None)))
+    wrapper.chmod(0o755)
+    with ThreadingHTTPServer(('127.0.0.1', 0), Upstream) as model:
+        server = Thread(target=model.serve_forever, daemon=True)
+        server.start()
+        try:
+            raw = yaml.safe_load(c['config'].read_text())
+            raw['llm'].update(base_url=f'http://127.0.0.1:{model.server_port}/v1', api_key='host-model-credential')
+            raw['experiments']['agents']['codex'] = {'binary': str(wrapper)}
+            c['config'].write_text(yaml.safe_dump(raw))
+
+            assert main(['run', '--benchmark', 'realbench', '--dataset', str(c['dataset']),
+                         '--tasks', 'dut', 'other', '--agents', 'codex', '--repeats', '2',
+                         '--max-active-runs', '2', '--config', str(c['config']), '--output-root', str(c['output']),
+                         '--poll-interval', '.05', '--timeout-seconds', '15']) == 1
+            batch = next((c['output'] / '_batches').iterdir())
+            manifest = read_json(batch / 'manifest.json')
+            summary = read_json(batch / 'summary.json')
+            assert summary['controller_status'] == 'paused' and kind in summary['pause_reason']
+            assert summary['execution_counts'] == {'interrupted': 2, 'queued': 2}
+            for run in summary['runs']:
+                if run['repeat'] == 1:
+                    failure = run['model_connection_failure']
+                    assert failure['kind'] == kind and failure['http_status'] == initial_status
+                    assert failure['consecutive_failures'] >= failures
+                    assert run['last_activity_at'] == run['segment_started_at']
+                    assert run['candidate_submissions'] == 0
+                else:
+                    assert run.get('started_at') is None
+            assert bool(Upstream.requests) == (initial_status is not None)
+            before = len(Upstream.requests)
+
+            Upstream.status = 200
+            assert main(['resume', '--batch', str(batch)]) == 0
+            assert read_json(batch / 'manifest.json') == manifest
+            summary = read_json(batch / 'summary.json')
+            assert summary['execution_counts'] == {'completed': 2, 'skipped': 2}
+            assert Upstream.requests[before:] == [('/v1/responses', 'Bearer host-model-credential', 'deepseek-flash')] * 2
+            for run in summary['runs']:
+                if run['repeat'] == 1:
+                    assert run['attempt'] == run['resume_count'] == 1
+                    assert run['evaluation_status'] == 'pass'
+                    assert 'model_connection_failure' not in run
+        finally:
+            model.shutdown()
+            server.join()
 
 
 def test_batch_resume_final_verification_does_not_launch_agent_or_reset_budget(module_case):
@@ -793,13 +1086,14 @@ def test_batch_resume_run_ids_never_launches_unselected_queue(module_case):
     c=module_case;config=load_config(c['config'])
     report={'agents':{'fake':{'errors':[]}},'tasks':{'dut':{'errors':[]}},'toolchain_bin':str(c['tools'])}
     batch,_=create_batch(c['config'],config,{'dut':c['tasks']['dut']},['fake'],3,1,c['output'],report,.05,100,None)
-    records=read_json(batch/'manifest.json')['runs'];unchanged={}
+    records=read_json(batch/'manifest.json')['runs']
     for r in records:
         d=Path(r['directory']);state=read_json(d/'experiment.json');state['execution_status']='cancelled'
         atomic_json(d/'experiment.json',state)
-        if r['repeat']!=2:unchanged[str(d)]=tree_fingerprint(d)
-    assert main(['resume','--batch',str(batch),'--run-ids','dut--fake--002'])==1
-    for d,before in unchanged.items():assert tree_fingerprint(Path(d))==before
+    assert main(['resume','--batch',str(batch),'--run-ids','dut--fake--002'])==0
+    for record in (records[0],records[2]):
+        state=read_json(Path(record['directory'])/'experiment.json')
+        assert state['execution_status']=='skipped' and state.get('started_at') is None
     selected=Path(records[1]['directory'])
     assert read_json(selected/'experiment.json')['evaluation_status']=='pass'
     assert len((c['root']/'events.jsonl').read_text().splitlines())==2

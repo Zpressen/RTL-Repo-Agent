@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from pathlib import Path
 
 from ..schemas.observed import ObservedAssignment, ObservedFragmentContract
@@ -43,7 +44,12 @@ def ancestor(node, types):
     return None
 
 
-def parse_contract_ast(parser, source, net_select_groups=()):
+def parse_contract_ast(parser, source, net_select_groups=(), blocking_selects=(), *, function_returns=False):
+    return parse_contract_ast_view(
+        parser, source, net_select_groups, blocking_selects, function_returns=function_returns)[:3]
+
+
+def parse_contract_ast_view(parser, source, net_select_groups=(), blocking_selects=(), *, function_returns=False):
     """Resolve known grammar ambiguities without editing candidate RTL.
 
     Parenthesize one element of an expression concatenation, so it cannot be
@@ -87,10 +93,23 @@ def parse_contract_ast(parser, source, net_select_groups=()):
         source = bytes(normalized)
     tree = parser.parse(source)
     spans = set()
+    return_selects = set()
     pending = [tree.root_node]
     while pending:
         node = pending.pop()
         pending.extend(node.children)  # Missing operators are anonymous nodes.
+        if function_returns and node.is_error:
+            function = ancestor(node, {'function_declaration'})
+            if function is not None:
+                name = next((source[n.start_byte:n.end_byte] for n in descendants(function)
+                             if n.type == 'function_identifier'), None)
+                if name:
+                    # Only wrap a constant slice of the enclosing function's
+                    # own return variable. Preserve the RHS and source offsets.
+                    match = re.match(rb'(' + re.escape(name) + rb'[ \t]*\[[ \t]*\d+[ \t]*:[ \t]*\d+[ \t]*\])[ \t]*=(?!=)',
+                                     source[node.start_byte:node.end_byte])
+                    if match:
+                        return_selects.add((node.start_byte, node.start_byte + match.end(1)))
         # Under unary/binary operators the same concatenation ambiguity can
         # become an erroneous casting_type rather than a missing increment.
         # Parentheses around one element preserve the original expression;
@@ -112,23 +131,31 @@ def parse_contract_ast(parser, source, net_select_groups=()):
         element = next((n for n in lvalue.named_children if n.type == 'variable_lvalue'), None)
         if element is not None:
             spans.add((element.start_byte, element.end_byte))
-    if not spans:
-        return tree, original_offsets, len(net_select_groups)
+    if original_offsets is not None:
+        blocking_selects = [(bisect_left(original_offsets, start), bisect_left(original_offsets, end))
+                            for start, end in blocking_selects]
+    blocking_selects = sorted(set(blocking_selects) | return_selects)
+    if not spans and not blocking_selects:
+        return tree, original_offsets, len(net_select_groups), source
     opens, closes = {}, {}
     for start, end in spans:
-        opens[start] = opens.get(start, 0) + 1
-        closes[end] = closes.get(end, 0) + 1
+        opens.setdefault(start, []).append(ord('('))
+        closes.setdefault(end, []).append(ord(')'))
+    for start, end in blocking_selects:
+        opens.setdefault(start, []).append(ord('{'))
+        closes.setdefault(end, []).append(ord('}'))
     normalized, offsets = bytearray(), []
     for position in range(len(source)+1):
-        for char, count in ((ord(')'), closes.get(position, 0)), (ord('('), opens.get(position, 0))):
-            normalized.extend([char]*count)
-            offsets.extend([position]*count)
+        extra = [*closes.get(position, ()), *opens.get(position, ())]
+        normalized.extend(extra)
+        offsets.extend([position]*len(extra))
         if position < len(source):
             normalized.append(source[position])
             offsets.append(position)
     offsets.append(len(source))
     if original_offsets is not None:offsets = [original_offsets[p] for p in offsets]
-    return parser.parse(bytes(normalized)), offsets, len(spans) + len(net_select_groups)
+    view = bytes(normalized)
+    return parser.parse(view), offsets, len(spans) + len(net_select_groups) + len(blocking_selects), view
 
 
 def base_signal(target):
@@ -212,7 +239,8 @@ def has_combinational_cycle(assignments):
     return any(visit(node) for node in graph)
 
 
-def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=None, net_select_groups=()):
+def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=None, net_select_groups=(),
+                blocking_selects=(), preprocessed=None, function_returns=False):
     report = ObservedFragmentContract(code_fingerprint=fingerprint(code))
     prefix = ""
     if not full_module:
@@ -227,10 +255,14 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         prefix = prefix.rstrip() + "\n"
     source = (code if full_module else prefix + code + "\nendmodule\n").encode()
     offset = prefix.count("\n")
+    source_lines = None
+    if preprocessed is not None:
+        source, source_lines = preprocessed
     try:
         from zerorepo.rtl_impl.debug_agent.trace_slicer import _get_ts_parser
         # Compiler locations are relative to the full submitted module.
-        tree, original_offsets, normalized_count = parse_contract_ast(_get_ts_parser(), source, net_select_groups)
+        tree, original_offsets, normalized_count = parse_contract_ast(
+            _get_ts_parser(), source, net_select_groups, blocking_selects, function_returns=function_returns)
     except Exception as exc:
         report.diagnostics.append(f"AST unavailable: {type(exc).__name__}: {exc}")
         return report
@@ -249,7 +281,19 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         return source[start:end].decode()
 
     def line(node):
-        return node.start_point.row + 1 - offset
+        row = node.start_point.row
+        return source_lines[row] if source_lines is not None and row < len(source_lines) else row + 1 - offset
+
+    if not report.complete:
+        pending = [tree.root_node]
+        locations = []
+        while pending and len(locations) < 5:
+            node = pending.pop()
+            if node.is_error or node.is_missing:
+                locations.append(f"{node.type} at source line {line(node)}, column {node.start_point.column + 1}")
+            pending.extend(reversed([child for child in node.children if child.has_error]))
+        if locations:
+            report.diagnostics.append("AST diagnostics: " + ", ".join(locations))
 
     def identifiers(node):
         return {text(n) for n in descendants(node) if n.type in {"simple_identifier", "escaped_identifier"}}
@@ -333,6 +377,9 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
             for name in dict.fromkeys(names):
                 report.declarations[name] = width
                 report.declaration_sites.setdefault(name, []).append(line(decl))
+        elif not full_module:
+            for name in dict.fromkeys(names):
+                report.context_declaration_sites.setdefault(name, []).append(line(decl))
 
     # This grammar also parses ordinary array NBA writes as clocking_drive.
     # Resolve that alternative using declarations; a real cb.signal drive must

@@ -77,13 +77,26 @@ rtl_experiments/<model>/<agent>/<batch_id>/<task>/run_001/attempt_001/
 
 ZeroRepo 启用 KG 时，启动前会只读检查 Neo4j 连接和认证；临时连接或会话失效最多尝试 3 次，认证和查询错误直接报告。`mode: required` 检查失败会显示启动阻塞，不会自动关闭 KG。数据库密码支持 YAML 中的 `${环境变量名}`，运行时在内存中展开。预检阻塞（`blocked / not_run`）且未启动 Agent 的任务，服务恢复后可用 `resume --batch <批次目录>` 在原 attempt 中启动，保留原顺序、并发和预算；已结束的失败实验仍需显式 `retry`，不会被普通续跑自动重做。
 
+## RealBench 仓库级四组消融
+
+`--ablation repo` 依次执行 `ours_full`、`ours_pg_codex_r`、`ours_p_codex_gr`、`codex_full`。每组五项任务全部结束后启动下一组。每项首个终验通过后停止，设计失败时最多再跑一次。
+
+`codex_full` 由框架接收首版及最多 30 份不同的 RTL 修订。重复提交相同 RTL 会复用验证结果。达到上限后，框架停止修复并独立复验最后一份获准候选。验证调用次数包含重复请求，修订用量以汇总中的 `repair_rounds_used` 为准。
+
+```bash
+PATH="$PWD/.hdl-tools/bin:$PATH" ./.venv-rtl/bin/python scripts/run_rtl_experiments.py run \
+  --ablation repo --repeats 2 --max-active-runs 4 --config configs/zerorepo_config.yaml --dry-run
+```
+
+去掉 `--dry-run` 启动批次。默认任务为 `aes_cipher_top`、`aes_inv_cipher_top`、`sdc_controller`、`e203_ifu`、`e203_exu_alu`。第 2 组复用同编号 Ours 尝试的规划、首版 RTL 和首验结果，第 3 组复用同编号的规划。对应工件缺失时使用另一次的有效工件。`summary.json` 和 `summary.csv` 记录逐次首验和终验、组别汇总、工件来源和修复用量。使用 `watch` 查看批次，使用 `resume` 继续可恢复的中断。
+
 ## RealBench 模块级实验
 
 ### ZeroRepo 模块规划流程
 
 新批次会在首次模型调用前检查冻结接口与依赖接口。宏头文件直接使用原文件，不由模型生成或修改；内部声明在 Stage3 保存前编译检查，漏写宏反引号等错误仅局部修正 `declarations`，不再到 Stage5 才作为环境问题中断。接口保留条件编译，必要宏头文件放在模块声明之前。原始固定资源错误和 debug 交付错误仍会保留现场并报告工具中断。运行命令、模型强度和预算不变；本次修正应新建批次运行，旧检查点不原地转换。
 
-增加 `--rtl-flow module` 后，仍使用现有 Stage1—Stage6：规格理解、模块内部职责、内部骨架、分块计划、生成和修复；不做仓库划分或多候选架构搜索。Neo4j 写入、检索与 debug 后端继续遵循 YAML。默认 `--rtl-flow repo` 使用同一精简 Schema 进行仓库架构规划；混合运行时该参数只改变 ZeroRepo。
+增加 `--rtl-flow module` 后，新批次使用 `module_flow_v2`。Stage1 提取目标行为，Stage3 一次完成内部职责与骨架规划，Stage4 本地排序，Stage5/6 继续生成与验证。默认发送直连依赖接口，其他接口和公开宏可按需查阅。Neo4j 和 debug 后端继续遵循 YAML。默认 `--rtl-flow repo` 使用仓库架构规划，混合运行时该参数只改变 ZeroRepo。
 
 ```bash
 # 单个模块；先预检，不编译、不调用模型。
@@ -92,7 +105,7 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
   --concurrency-per-task 5 --max-active-runs 5 \
   --config configs/zerorepo_config.yaml --dry-run
 
-# AES 逆向任务组，依次执行 5 个模块，各重复 5 次。
+# AES 逆向任务组，依次执行 5 个模块，每个模块至多尝试 5 次。
 python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks aes_inv_cipher_top --agents zerorepo --rtl-flow module --repeats 5 \
   --concurrency-per-task 5 --max-active-runs 5 \
@@ -117,6 +130,8 @@ python scripts/validate_module_flow_backend.py
 
 `resume/retry` 继承批次流程，不能把旧仓库流程 attempt 切换成模块流程。新模式另建批次，历史结果不改写。模块规划、片段生成修正与功能修复分别记录；首次完整候选的验证是首次生成结果，最终独立复验是修复后结果，最多允许 15 个完整候选修订。模块模式遇到验证环境或必需图谱错误会保存进度并标为 `interrupted / tool_error`，可排除环境问题后续跑；不会自动重做已结束样本。
 
+为 RealBench 命令加上 `--round-robin --max-active-runs 5` 可逐轮执行，并按任务顺序填充最多 5 个并发位置。每轮给尚未通过的模块一次尝试，整轮结束后才开始下一轮。`--repeats` 设定每个模块的尝试上限，`--timeout-seconds` 可限制单次尝试的执行时间。
+
 完整编译跨进程串行；`compile_output.json` 分别记录 `compile_queue_seconds` 和实际执行的 `duration_seconds`，排队时间不计入编译超时。
 
 ```bash
@@ -132,13 +147,13 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
   --concurrency-per-task 2 --max-active-runs 5 \
   --config configs/zerorepo_config.yaml --dry-run
 
-# 单模块，5 次独立运行。
+# 单模块，最多尝试 5 次，首次最终仿真通过后结束。
 python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks sd_crc_7 --agents zerorepo --repeats 5 \
   --concurrency-per-task 5 --config configs/zerorepo_config.yaml
 
 # SDC 整组：按 benchmark_info.py 顺序依次运行全部 14 个模块。
-# 每个模块内并发跑 5 次；本模块全部结束（含最终复验）后再运行下一个。
+# 每个模块的尝试按顺序运行，直到通过最终复验或用完次数，再运行下一个。
 # 可先加 --dry-run 查看展开后的模块顺序，不调用模型。
 python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks sdc_controller_top --agents zerorepo --repeats 5 \
@@ -207,11 +222,22 @@ python scripts/run_rtl_experiments.py wave --check-dir <check_dir> --mode first-
 
 顶层任务组包括 `sdc_controller_top` / `sdc_controller`（14 项）、`aes_cipher_top`（4 项）、`aes_inv_cipher_top`（5 项）、`e203_cpu_top`（40 项）、`e203_ifu`（6 项）、`e203_exu_alu`（8 项），按 `benchmark_info.py` 的传递依赖展开，只包含该顶层及其依赖的模块任务。外部固定依赖仍由验证器提供；不作为生成任务。顺序采用该文件的模块定义顺序，E203 CPU 展开包含原 `system_info` 漏列的 `e203_cpu`。
 
-设计族整组入口 `sdc`（14 项）、`aes`（6 项）和 `e203_hbirdv2`（40 项）继续可用。前一个模块的所有 Agent 和重复运行结束后，才启动后一个，失败或阻塞也会继续下一模块。`retry/resume` 继承该顺序。组选项可混用，按首次出现去重；混用时整批按展开顺序执行。上述顶层名现在表示整组；仅测试自身用 `module:<模块名>`（所有模块均支持）。其他单模块名及 `all` 沿用原并行调度。
+RealBench 对每个模块与 Agent 组合独立计数。`--repeats` 指定尝试上限，默认 5，可设为 1–5。一个组合同时运行一次，最终仿真通过后将剩余尝试记为 `skipped`。单个 Agent 失败后启动下一个尝试，用完上限仍未通过则记为 `fail`。`--max-active-runs` 限制全批次并发，`--concurrency-per-task` 限制同一模块下不同 Agent 的并发。
+
+实验启动器为本地 Codex Agent 和 ZeroRepo 的 Codex 调试进程建立独立网络命名空间。模型请求通过宿主机转发到配置的推理接口。任务 shell、内置搜索和联网工具受同一限制。手动执行隔离任务也使用项目入口。
+
+```bash
+./.venv-rtl/bin/python scripts/run_isolated_codex.py \
+  --workspace /path/to/task/workspace \
+  --config configs/zerorepo_config.yaml \
+  --prompt '根据目录里的规格修复 RTL'
+```
+
+设计族入口 `sdc`（14 项）、`aes`（6 项）和 `e203_hbirdv2`（40 项）按展开顺序运行。前一个模块的各 Agent 均通过、用完次数或遇到启动阻塞后，调度器进入下一模块。组选项可混用，按首次出现去重。用 `module:<模块名>` 只选择给定模块。显式模块列表及 `all` 支持多个模块并行。
 
 资源检查、校准与 dry-run 应在目标服务器重新执行；本机测量报告不纳入版本控制。
 
-输出路径与系统实验相同，汇总记录 `benchmark=realbench`、`task_level=module`、设计族和首次/最终验证结果。`initial_evaluation_status` 是首次验证结果，`evaluation_status` 是最终 RTL 的独立复验结果；修复后结果不能混作一次生成 pass@k。`retry` 显式创建新 attempt；`resume` 在原 attempt 中继续未完成项，保留已结束结果；均继承批次并发配置。现有不带 `--benchmark` 的系统任务命令保持原义。
+输出路径与系统实验相同。`initial_evaluation_status` 是首次验证结果，`evaluation_status` 是最终 RTL 的独立复验结果。`summary.json` 的 `module_results` 记录每个模块与 Agent 组合的最终结果、实际尝试次数和跳过次数。模块级新批次通过 `resume` 在原预算内继续未完成项。需要重新进行独立实验时，用 `run` 创建新批次。历史批次保留原先记录的调度策略。
 
 ## 原 Agent 命令
 
@@ -242,7 +268,19 @@ bash scripts/run_main.sh rtl_dataset/sdc_controller
 bash scripts/run_main.sh --plan
 ```
 
-`--plan` 和 `--generate` 互斥。当前统一版本为 `planning_compact_v1`：Stage4 无模型调用，生成任务只保存块引用和顺序；Stage5 code-only，Stage6 优先确定性拼装。编译和功能问题交给统一验证及 YAML debug 后端，不再额外启动模块语法修复循环。
+`--plan` 和 `--generate` 互斥。当前统一版本为 `planning_compact_v3`。Stage4 只保存块引用和顺序。RealBench 模块可以将未完成的片段交给拼装和统一修复。Stage6 合并结果通过检查后才替换原候选。
+
+从原 attempt 接着跑 11 月 28 日的 RealBench 模块批次时，先加 `--dry-run`
+核对续跑清单。第一次正式升级使用 `--upgrade-planner`，之后中断使用普通 `resume`。
+
+```bash
+./.venv-rtl/bin/python scripts/run_rtl_experiments.py resume \
+  --batch 20261128T122904Z_384a58ef --upgrade-planner --dry-run
+```
+
+Stage5 默认仍在 600 秒无正文推理超时后停止。需要对照测试时，将
+`rtl_module_planner.request_policy.stages.stage5_codegen.retry_reasoning_timeout_once` 设为
+`true`，新批次允许同一片段在原有预算内重试一次。CSV 与 JSON 汇总记录该设置和实际重试次数。
 
 新版目录用 `--resume` 恢复阶段/片段，保留原 attempt、已结束结果、修复后的 RTL 和累计预算。旧检查点不自动转换；历史 ZeroRepo 批次改用：
 

@@ -31,7 +31,7 @@ flowchart LR
 
 规划主线包含 Stage1—Stage6。Stage1—Stage4 准备事实、架构、骨架和任务；随后按模块执行 Stage5 片段生成和 Stage6 合并。源码中的阶段完成状态、语法通过状态和功能验证结果需要分别查看。
 
-当前统一规划版本是 **`planning_compact_v1`**。仓库模式保留三候选架构、双轮排名和必要仲裁；模块模式只划分模块内部职责。Stage3 使用固定接口、共享声明及最小 `reads/writes` 功能块，Stage4 在两种模式下都只做程序排序、不调用模型。Stage5 只生成代码片段，Stage6 先确定性拼装，结构集成失败最多请求一次合并，再交给统一验证和 YAML debug 后端。
+当前统一规划版本是 **`planning_compact_v3`**。仓库模式保留三候选架构、双轮排名和必要仲裁；新模块批次使用 **`module_flow_v2`**，在 Stage3 同时规划共享声明和内部功能块，Stage2 职责工件由功能块派生。Stage4 在两种模式下都只做程序排序。RealBench 模块在 Stage5 遇到个别生成或结构问题时保留证据，Stage6 可交付部分候选，统一验证和调试负责补齐。
 
 原始规格和图片各冻结一份；需求使用短来源 ID。模型上下文只包含当前块、相关原文、接口、共享声明和直接依赖，其他内容通过工具读取。已移除逐条行为义务、状态角色覆盖、合同副本、证据逐字绑定及长篇自评。KG、AST、仿真、波形、阶段/片段检查点与修复预算继续保留。
 
@@ -300,7 +300,7 @@ python scripts/run_rtl_experiments.py run \
 
 #### RealBench 模块级实验
 
-ZeroRepo 可加 `--rtl-flow module`，在原 `PlannerRunner` 中运行模块流程：保留 Stage1 规格与图片理解、Stage2 模块内职责划分、Stage3 内部骨架、Stage4 分块计划以及 Stage5/6 生成与拼装，删除仓库架构搜索及跨模块规划。知识图谱继续按 YAML 写入和查询模块证据、职责、信号、代码与验证结果；固定依赖只提供接口，不生成其实现。默认 `--rtl-flow repo` 使用同一精简结构进行仓库架构规划，Codex/CC adapter 不受此参数影响。
+ZeroRepo 可加 `--rtl-flow module`，在原 `PlannerRunner` 中运行固定模块流程。Stage1 从目标规格提取行为需求，Stage3 一次完成职责划分和内部骨架，Stage4 程序排序，Stage5/6 按块生成与拼装。固定依赖由编译器使用完整接口，模型默认收到直连接口并可按需查阅其他声明和宏。KG 按 YAML 记录规划和验证证据。默认 `--rtl-flow repo` 使用仓库架构规划，Codex/CC adapter 不受此参数影响。
 
 ```bash
 python scripts/run_rtl_experiments.py run --benchmark realbench \
@@ -313,7 +313,7 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
 
 模块编译跨进程限制为 1，锁等待不计入编译时限；队列等待时间与实际编译耗时分别保存在编译结果中。全部 60 项的资源与接口检查可运行 `python scripts/check_module_flow_resources.py`，报告在本地保存为 `docs/module-flow-resource-audit.json`（不提交）。完整命令见 [run_command.md](run_command.md#zerorepo-模块规划流程)。
 
-模块接口提取保留条件编译分支。ZeroRepo 在首次模型请求前编译检查冻结接口与固定依赖接口；原始固定资源损坏会保存现场并中断。宏头文件直接复制原文件，作为只读输入提供给 Stage3，必要 include 统一放在模块声明之前。模型生成的内部声明在 Stage3 保存前编译检查，出错只修正 `declarations`，沿用原请求预算；Stage5 不再重复单独检查共享骨架并将此类模型错误标为工具中断。Codex debug 仅容许 `.git`、`.codex`、`.agents` 三个空运行目录，目录内容、符号链接和规格改动仍会阻止交付；交付错误报告为工具中断，不以旧 RTL 的复验失败代替。此修正不改变模型配置、阶段或修复预算，新代码使用新批次运行，历史结果保持原样。
+模块接口提取保留条件编译分支。ZeroRepo 在首次模型请求前编译检查冻结接口与固定依赖接口，原始固定资源损坏会保存现场并中断。宏头文件原样提供给编译器，模型可按宏名读取定义。模型生成的内部声明在 Stage3 保存前编译检查，出错时局部修正 `declarations`，沿用原请求预算。Codex debug 仅容许 `.git`、`.codex`、`.agents` 三个空运行目录，目录内容、符号链接和规格改动仍会阻止交付。交付错误报告为工具中断。旧模块批次使用匹配版本的运行时。
 
 运行结果按机器和工具链而异，生成的本地验证报告不纳入版本控制。可用 `python scripts/validate_module_flow_backend.py` 重跑这三项本地验证；该命令会编译仿真，不调用模型、不修改数据集或历史实验。
 
@@ -334,7 +334,7 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks sd_crc_7 --agents zerorepo --repeats 5 \
   --concurrency-per-task 5 --config configs/zerorepo_config.yaml
 
-# 顺序运行 SDC 的全部 14 个模块；同一模块的 5 次运行仍可并发。
+# 顺序运行 SDC 的 14 个模块，每个模块至多尝试 5 次，首个最终仿真通过后继续。
 python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks sdc_controller_top --agents zerorepo --repeats 5 \
   --concurrency-per-task 5 --config configs/zerorepo_config.yaml
@@ -344,7 +344,7 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks aes_cipher_top --agents zerorepo --repeats 5 \
   --concurrency-per-task 5 --config configs/zerorepo_config.yaml
 
-# 全部 60 项，三种 Agent，各重复 5 次；全批次同时运行最多 5 次。
+# 全部 60 项和三种 Agent，每个模块与 Agent 组合最多尝试 5 次。
 python scripts/run_rtl_experiments.py run --benchmark realbench \
   --tasks all --agents zerorepo codex claude_code --repeats 5 \
   --concurrency-per-task 2 --max-active-runs 5 \

@@ -1,8 +1,9 @@
 """Durable experiment workers, per-task scheduling and independent monitoring."""
 from __future__ import annotations
 
-from collections import Counter
-from contextlib import contextmanager, nullcontext
+from collections import Counter, defaultdict
+from collections.abc import Collection
+from contextlib import ExitStack, contextmanager, nullcontext
 import csv
 import codecs
 from datetime import datetime, timezone
@@ -26,10 +27,13 @@ from . import adapters
 from .common import (ACTIVE, ROOT, SCRIPT, atomic_json, config_fingerprint, descendants, digest, is_alive,
                      process_identity, protect_config, read_json, redact, slug, terminate_tree, tree_fingerprint)
 from .config import load_config, python_binary
+from .module_attempts import MAX_ATTEMPTS, module_key, module_results, passed_modules
 from .verification import verify
+from zerorepo.rtl_impl.codex_debug.provider_bridge import RelayConfigurationError
+from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, PLANNING_VERSION
 
-
-from zerorepo.rtl_impl.planning_version import PLANNING_VERSION
+CONNECTION_FAILURE_TASK_LIMIT = 2
+CONNECTION_FAILURE_WINDOW_SECONDS = 300
 
 
 def copy_inputs(source: Path, destination: Path) -> None:
@@ -40,13 +44,26 @@ def copy_inputs(source: Path, destination: Path) -> None:
 def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str], repeats: int,
                  concurrency: int, output: Path, preflight: dict, interval: float,
                  stall_seconds: float, timeout: float | None, max_active_runs: int | None = None,
-                 task_order: list[str] | None = None, rtl_flow: str = "repo") -> tuple[Path, dict]:
+                 task_order: list[str] | None = None, rtl_flow: str = "repo",
+                 debug_replays: dict[str, dict] | None = None, *, round_robin: bool = False,
+                 ablation: str | None = None) -> tuple[Path, dict]:
     if rtl_flow not in {"repo", "module"}:
         raise ValueError("Unknown RTL flow")
     if rtl_flow == "module" and any(t.get("benchmark") != "realbench" for t in tasks.values()):
         raise ValueError("Module flow requires RealBench module tasks")
     if task_order is not None and (len(task_order) != len(tasks) or set(task_order) != set(tasks)):
         raise ValueError("Sequential task order must contain each selected task exactly once")
+    benchmarks = {task.get("benchmark", "rtl_dataset") for task in tasks.values()}
+    if len(benchmarks) != 1:
+        raise ValueError("A batch must use one benchmark")
+    benchmark = next(iter(benchmarks))
+    adaptive_modules = benchmark == 'realbench'
+    if round_robin:
+        if not adaptive_modules:
+            raise ValueError("Round-robin scheduling requires RealBench module tasks")
+        task_order = list(tasks) if task_order is None else task_order
+    if adaptive_modules and not 1 <= repeats <= MAX_ATTEMPTS:
+        raise ValueError(f'RealBench modules support 1 to {MAX_ATTEMPTS} attempts per task and agent')
     batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
     batch = output / "_batches" / batch_id
     batch.mkdir(parents=True)
@@ -54,23 +71,31 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
     (batch / "config.yaml").write_text(yaml.safe_dump(frozen, allow_unicode=True), encoding="utf-8")
     model = config["llm"]["model"]
     descriptors = {}
-    benchmarks = {task.get("benchmark", "rtl_dataset") for task in tasks.values()}
-    if len(benchmarks) != 1:
-        raise ValueError("A batch must use one benchmark")
-    benchmark = next(iter(benchmarks))
     for name, task in tasks.items():
         snapshot = batch / "inputs" / name
         module_data = {}
         if benchmark == "realbench":
             from .realbench import snapshot as snapshot_module, calibrate
             try:
-                module_data = snapshot_module(task, snapshot, batch / "oracles" / name)
+                if debug_replays is None:
+                    module_data = snapshot_module(task, snapshot, batch / "oracles" / name,
+                                                  module_planning=rtl_flow == "module" and "zerorepo" in agents)
+                else:
+                    from .realbench import validate_snapshot
+                    validate_snapshot(task)
+                    oracle = batch / "oracles" / name
+                    copy_inputs(Path(task["snapshot"]), snapshot)
+                    copy_inputs(Path(task["oracle_snapshot"]), oracle)
+                    module_data = {"oracle_snapshot": str(oracle)}
             except (OSError, ValueError) as exc:
                 preflight["tasks"][name]["errors"].append(f"RealBench snapshot failed: {exc}")
                 snapshot.mkdir(parents=True, exist_ok=True)
                 (snapshot / Path(task["spec"]).name).touch(exist_ok=True)
         else:
             copy_inputs(Path(task["directory"]), snapshot)
+            if ablation:
+                from .ablation import snapshot_headers
+                module_data = snapshot_headers(task, preflight["tasks"][name], snapshot)
         desc = {**task, **preflight["tasks"][name], **module_data, "snapshot": str(snapshot),
                 "verifier": str(snapshot / "verify_test" / Path(task["verifier"]).name),
                 "input_fingerprint": tree_fingerprint(snapshot), "toolchain_bin": preflight["toolchain_bin"]}
@@ -87,7 +112,10 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
         atomic_json(descriptor_path, desc)
         descriptors[name] = str(descriptor_path)
     manifest = {"schema_version": 1, "batch_id": batch_id, "created_at": time.time(),
-                "planning_version": PLANNING_VERSION, "rtl_flow": rtl_flow, "rtl_flow_version": "module_flow_v1" if rtl_flow == "module" else "repo",
+                "planning_version": PLANNING_VERSION, "rtl_flow": rtl_flow,
+                "rtl_flow_version": MODULE_FLOW_VERSION if rtl_flow == "module" else "repo",
+                "retry_reasoning_timeout_once": config.get("rtl_module_planner", {}).get("request_policy", {})
+                    .get("stages", {}).get("stage5_codegen", {}).get("retry_reasoning_timeout_once") is True,
                 "output_root": str(output), "config_source": str(config_path), "config_fingerprint": config_fingerprint(config),
                 "config": str(batch / "config.yaml"), "model": model, "model_directory": slug(model),
                 "concurrency_per_task": concurrency, "poll_interval": interval, "stall_seconds": stall_seconds,
@@ -95,6 +123,13 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
                 "task_order": task_order,
                 "max_active_runs": max_active_runs if max_active_runs is not None else (5 if benchmark == "realbench" else None),
                 "timeout_seconds": timeout, "preflight": preflight, "runs": []}
+    if adaptive_modules:
+        manifest['module_attempt_limit'] = repeats
+    if round_robin:
+        manifest['round_robin'] = True
+    if ablation:
+        from .ablation import GROUPS
+        manifest.update(ablation=ablation, ablation_groups=list(GROUPS), ablation_attempt_limit=repeats)
     # Interleave agents/repeats within each task; the scheduler scans every task
     # rather than letting a full task's semaphore block the rest of the queue.
     for repeat in range(1, repeats + 1):
@@ -103,25 +138,39 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
                 record = {"run_id": f"{name}--{agent}--{repeat:03d}", "task": name, "agent": agent,
                           "repeat": repeat, "attempts": [], "task_descriptor": descriptors[name],
                           "spec_name": Path(task["spec"]).name, "verifier_name": Path(task["verifier"]).name}
-                make_attempt(batch, manifest, record, config, preflight)
+                if ablation:
+                    record.update(ablation_group=agent, agent=GROUPS[agent]["agent"])
+                if debug_replays is not None and record["run_id"] not in debug_replays:
+                    continue
+                make_attempt(batch, manifest, record, config, preflight,
+                             debug_replay=debug_replays.get(record["run_id"]) if debug_replays else None)
                 manifest["runs"].append(record)
     if task_order:
         rank = {name: i for i, name in enumerate(task_order)}
-        manifest["runs"].sort(key=lambda record: rank[record["task"]])
+        if round_robin:
+            manifest["runs"].sort(key=lambda record: (record["repeat"], rank[record["task"]]))
+        else:
+            manifest["runs"].sort(key=lambda record: rank[record["task"]])
     atomic_json(batch / "manifest.json", manifest)
     return batch, credentials
 
 
 def make_attempt(batch: Path, manifest: dict, record: dict, config: dict, preflight: dict,
-                 *, resume_from: dict | None = None, config_file: Path | None = None) -> None:
+                 *, resume_from: dict | None = None, config_file: Path | None = None, debug_replay: dict | None = None) -> None:
     attempt = len(record["attempts"]) + 1
-    directory = (Path(manifest["output_root"]) / manifest["model_directory"] / record["agent"] /
+    group = record.get("ablation_group")
+    directory = (Path(manifest["output_root"]) / manifest["model_directory"] / (group or record["agent"]) /
                  manifest["batch_id"] / record["task"] / f"run_{record['repeat']:03d}" / f"attempt_{attempt:03d}")
     directory.mkdir(parents=True, exist_ok=False)
     for name in ("workspace/rtl", "logs", "runtime", "input/rtl_dataset", "verification"):
         (directory / name).mkdir(parents=True, exist_ok=True)
     descriptor = read_json(Path(record["task_descriptor"]))
-    copy_inputs(Path(descriptor["snapshot"]), directory / "input/rtl_dataset" / record["task"])
+    public = directory / "input/rtl_dataset" / record["task"]
+    if group:
+        from .ablation import copy_public_task
+        copy_public_task(descriptor, public)
+    else:
+        copy_inputs(Path(descriptor["snapshot"]), public)
     if resume_from:
         from .resuming import copy_resume_workspace
         try:
@@ -129,10 +178,13 @@ def make_attempt(batch: Path, manifest: dict, record: dict, config: dict, prefli
         except BaseException:
             shutil.rmtree(directory)
             raise
-    errors = preflight["agents"][record["agent"]]["errors"] + preflight["tasks"][record["task"]]["errors"]
+    agent_info = preflight["agents"][group or record["agent"]]
+    errors = agent_info["errors"] + preflight["tasks"][record["task"]]["errors"]
     state = {key: record[key] for key in ("run_id", "task", "agent", "repeat", "task_descriptor", "spec_name", "verifier_name")}
     state.update({"batch_id": manifest["batch_id"], "model": manifest["model"], "attempt": attempt,
                   "planning_version": manifest.get("planning_version", "legacy") if record["agent"] == "zerorepo" else "native",
+                  "retry_reasoning_timeout_once": manifest.get("retry_reasoning_timeout_once", False)
+                      if record["agent"] == "zerorepo" else None,
                   "rtl_flow": manifest.get("rtl_flow", "repo") if record["agent"] == "zerorepo" else "native",
                   "rtl_flow_version": manifest.get("rtl_flow_version", "repo") if record["agent"] == "zerorepo" else "native",
                   "benchmark": descriptor.get("benchmark", "rtl_dataset"), "task_level": descriptor.get("task_level", "system"),
@@ -141,13 +193,22 @@ def make_attempt(batch: Path, manifest: dict, record: dict, config: dict, prefli
                   "config_fingerprint": config_fingerprint(config),
                   "python": python_binary(config), "toolchain_bin": preflight["toolchain_bin"],
                   "input_fingerprint": descriptor["input_fingerprint"],
-                  "cli_version": preflight["agents"][record["agent"]].get("version"),
-                  "agent_binary": preflight["agents"][record["agent"]].get("executable"),
+                  "cli_version": agent_info.get("version"),
+                  "agent_binary": agent_info.get("executable"),
                   "execution_status": "blocked" if errors else "queued", "evaluation_status": "not_run",
                   "reason": "; ".join(errors), "created_at": time.time(), "heartbeat_at": None,
                   "verification_calls": 0, "reported_repair_rounds": None})
+    if group:
+        state.update(ablation_group=group, ablation_attempt=record["repeat"],
+                     public_input_fingerprint=tree_fingerprint(public))
     if resume_from:
         state.update(resume_from=resume_from["directory"], resume_spec_path=resume_from["spec"])
+    if debug_replay is not None:
+        seed = directory / "input/replay_seed"
+        copy_inputs(Path(debug_replay["seed"]), seed)
+        if tree_fingerprint(seed) != debug_replay["fingerprint"]:
+            raise ValueError("Initial debug replay RTL changed during snapshot")
+        state["debug_replay"] = {**debug_replay, "frozen_seed": str(seed)}
     if descriptor.get("task_level") == "module":
         budget_dir = batch / "repair_budgets" / record["run_id"] / f"attempt_{attempt:03d}"
         try:
@@ -189,6 +250,21 @@ def attach_module_budget(state: dict, batch: Path):
                  repair_budget_dir=str(budget_dir), **summary(budget_dir))
 
 
+def attach_repo_codex_budget(state: dict, batch: Path, *, initial: tuple[Path, Path] | None = None):
+    from .repair_budget import initialize_repo_codex, summary
+
+    budget_dir = batch / "repair_budgets" / state["run_id"] / f"attempt_{state['attempt']:03d}"
+    history = Path(state["directory"]) / "verification/history"
+    if not (budget_dir / "budget.json").is_file():
+        initialize_repo_codex(budget_dir, history, initial=initial)
+    base = state.get("final_task_descriptor", state["task_descriptor"])
+    descriptor = read_json(Path(base))
+    budget_descriptor = budget_dir / "descriptor.json"
+    atomic_json(budget_descriptor, {**descriptor, "repair_budget_dir": str(budget_dir)})
+    state.update(task_descriptor=str(budget_descriptor), final_task_descriptor=base,
+                 repair_budget_dir=str(budget_dir), **summary(budget_dir))
+
+
 @contextmanager
 def controller_lock(batch: Path):
     with (batch / "controller.lock").open("a") as stream:
@@ -206,9 +282,12 @@ def event(batch: Path, kind: str, state: dict | None, message: str) -> None:
     row = {"time": time.time(), "kind": kind, "message": message}
     if state:
         row.update({key: state[key] for key in ("run_id", "model", "task", "agent", "repeat", "attempt")})
+        if state.get("ablation_group"):
+            row.update(ablation_group=state["ablation_group"], ablation_attempt=state["ablation_attempt"])
     with (batch / "events.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-    label = f"model={state['model']} task={state['task']} agent={state['agent']} repeat={state['repeat']} attempt={state['attempt']} " if state else ""
+    label = (f"model={state['model']} task={state['task']} agent={state.get('ablation_group', state['agent'])} "
+             f"repeat={state['repeat']} attempt={state['attempt']} " if state else "")
     print(f"[{kind}] {label}{message}", flush=True)
 
 
@@ -226,7 +305,7 @@ def observed_state(state: dict, controller: dict, now: float, interval: float, s
         if now - state.get("last_activity_at", state.get("started_at", now)) >= stall_seconds:
             warnings.append("stalled")
     pending = observed["execution_status"] in ACTIVE | {"queued"}
-    if pending and controller:
+    if pending and controller and controller.get("status") != "paused":
         if not is_alive(controller.get("identity")):
             warnings.append("controller_lost")
         elif now - controller.get("heartbeat_at", now) > max(15, interval * 3):
@@ -257,14 +336,39 @@ def write_summary(batch: Path) -> list[dict]:
     manifest, states = batch_states(batch)
     summary = {"batch_id": manifest["batch_id"], "updated_at": time.time(), "total": len(states),
                "planning_version": manifest.get("planning_version", "legacy"),
+               "retry_reasoning_timeout_once": manifest.get("retry_reasoning_timeout_once", False),
                "rtl_flow": manifest.get("rtl_flow", "repo"), "rtl_flow_version": manifest.get("rtl_flow_version", "repo"),
                "execution_counts": dict(Counter(s["execution_status"] for s in states)),
                "evaluation_counts": dict(Counter(s["evaluation_status"] for s in states)), "runs": states}
+    controller = read_json(batch / "controller.json", {})
+    if controller.get("status") == "paused":
+        summary.update(controller_status="paused", pause_reason=controller["pause_reason"])
+    if limit := manifest.get('module_attempt_limit'):
+        summary['module_attempt_limit'] = limit
+        summary['module_results'] = module_results(states, limit)
+    if manifest.get("round_robin"):
+        summary["round_robin"] = True
+    if manifest.get("ablation"):
+        from .ablation import results
+        summary.update(ablation=manifest["ablation"], ablation_groups=manifest["ablation_groups"],
+                       ablation_attempt_limit=manifest["ablation_attempt_limit"], ablation_results=results(states))
     atomic_json(batch / "summary.json", summary)
     fields = ["run_id", "model", "agent", "task", "benchmark", "task_level", "planning_version", "rtl_flow", "rtl_flow_version", "family", "repeat", "attempt", "execution_status", "initial_evaluation_status", "evaluation_status",
               "stop_reason", "max_repair_rounds", "repair_rounds_used", "candidate_submissions", "repair_budget_exhausted",
               "duration_seconds", "exit_code", "reason", "verification_calls", "reported_repair_rounds",
-              "planning_api_attempts", "planning_repair_requests", "generation_api_attempts", "fragment_repair_requests", "directory"]
+              "planning_api_attempts", "planning_repair_requests", "generation_api_attempts", "fragment_repair_requests",
+              "retry_reasoning_timeout_once", "fragment_lookup_requests", "fragment_code_candidates",
+              "fragment_compiler_checks", "fragment_reasoning_retries", "origin_planning_version",
+              "first_assembly_compile_status", "first_assembly_missing_fragments", "initial_failure_kind",
+              "initial_simulation_samples", "initial_simulation_mismatches", "directory"]
+    if manifest.get("ablation"):
+        fields.extend(("ablation_group", "ablation_attempt", "ablation_result", "ablation_phase", "failure_phase",
+                       "artifact_source_run_id", "artifact_source_attempt", "plan_fingerprint", "initial_rtl_fingerprint",
+                       "initial_evaluation_file", "initial_evaluation_fingerprint", "final_rtl_fingerprint",
+                       "initial_contract_status", "deferred_fragment_count", "assembly_handoff_fingerprint",
+                       "repair_backend", "repair_budget_unit", "repair_budget_limit", "repair_budget_used"))
+        outcomes = {(row["task"], row["group"]): row["status"] for row in summary["ablation_results"]}
+        states = [{**state, "ablation_result": outcomes.get((state["task"], state.get("ablation_group")))} for state in states]
     stream = io.StringIO(newline="")
     writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
@@ -276,10 +380,57 @@ def write_summary(batch: Path) -> list[dict]:
     return states
 
 
-def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids: set[str] | None = None) -> int:
+def skip_passed_module_attempts(batch: Path, states: Collection[dict]) -> None:
+    passed = passed_modules(states)
+    for state in states:
+        winner = passed.get(module_key(state))
+        if winner and state['execution_status'] in {'queued', 'cancelled', 'blocked'} and not state.get('started_at'):
+            reason = f'Module already passed in {winner}'
+            state.update(execution_status='skipped', stop_reason='module_passed', reason=reason, ended_at=time.time())
+            atomic_json(Path(state['directory']) / 'experiment.json', state)
+            event(batch, '跳过后续尝试', state, reason)
+
+
+class AdoptedWorker:
+    """Observe an existing worker whose original controller has exited."""
+
+    def __init__(self, identity: dict):
+        self.identity = identity
+        self.pid = identity["pid"]
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and not is_alive(self.identity):
+            self.returncode = -1  # The worker's persisted state carries its actual outcome.
+        return self.returncode
+
+    def send_signal(self, sig):
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(f"worker {self.pid}", timeout)
+            time.sleep(0.05)
+        return self.returncode
+
+
+def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids: set[str] | None = None,
+             adopt_workers: dict[str, dict] | None = None, parallel_ablation: bool = False) -> int:
     with nullcontext() if lock_held else controller_lock(batch):
         manifest = read_json(batch / "manifest.json")
         records = [record for record in manifest["runs"] if run_ids is None or record["run_id"] in run_ids]
+        attempt_limit = manifest.get('module_attempt_limit')
+        round_robin = manifest.get("round_robin", False)
+
+        def concurrency_key(state):
+            return (state["ablation_group"], state["task"]) if parallel_ablation else state["task"]
+
         interval = manifest["poll_interval"]
         stop = threading.Event()
         previous = {}
@@ -289,9 +440,17 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
         atomic_json(batch / "controller.json", controller)
         active = {}
         warned = set()
+        connection_failures = defaultdict(dict)
+        affected_modules = set()
+        pause_reason = ""
         try:
             for record in records:
-                state = read_json(Path(record["directory"]) / "experiment.json")
+                path = Path(record["directory"]) / "experiment.json"
+                state = read_json(path)
+                if identity := (adopt_workers or {}).get(record["run_id"]):
+                    log = (path.parent / "logs/worker.log").open("ab")
+                    active[record["run_id"]] = (AdoptedWorker(identity), path, log)
+                    event(batch, "接管运行中任务", state, f"worker PID={identity['pid']}")
                 if state["execution_status"] == "blocked":
                     event(batch, "启动阻塞", state, state["reason"])
             while True:
@@ -301,6 +460,8 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
                     state = read_json(path)
                     if process.poll() is not None:
                         log.close()
+                        if isinstance(process, AdoptedWorker):
+                            state = read_json(path)
                         if state["execution_status"] in ACTIVE:
                             for identity in [state.get("agent_identity"), *state.get("descendants", [])]:
                                 if identity:
@@ -311,13 +472,43 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
                         kind = "实验中断" if state["execution_status"] in {"interrupted", "timed_out", "error"} else "实验结束"
                         event(batch, kind, state, f"execution={state['execution_status']} evaluation={state['evaluation_status']} "
                               f"{state.get('reason', '')} logs={path.parent / 'logs'}")
+                        if (isinstance(process, AdoptedWorker) and manifest.get("ours_timeout_disabled")
+                                and state.get("ablation_group") == "ours_full"
+                                and state["execution_status"] == "timed_out"
+                                and state.get("ablation_phase") in {"planning", "generation", "final_verification"}):
+                            from .ablation import resume_expired_ours
+                            resume_expired_ours(state, path)
+                            event(batch, "原尝试续排", state, "Previous worker reached the removed experiment deadline.")
+                        if failure := state.get("model_connection_failure"):
+                            if not round_robin:
+                                affected_modules.add(module_key(state))
+                            tasks = connection_failures[failure["kind"]]
+                            now = time.monotonic()
+                            tasks[state["task"]] = now
+                            recent = sorted(task for task, when in tasks.items()
+                                            if now - when <= CONNECTION_FAILURE_WINDOW_SECONDS)
+                            if manifest.get("task_order") and not round_robin and not pause_reason:
+                                pause_reason = f"Ordered task {state['task']} requires resume after model connection failure ({failure['kind']})"
+                            elif len(recent) >= CONNECTION_FAILURE_TASK_LIMIT and not pause_reason:
+                                pause_reason = f"Repeated Codex model connection failure ({failure['kind']}): {', '.join(recent)}"
                         del active[run_id]
                     elif time.time() - state.get("last_activity_at", state.get("started_at", time.time())) >= manifest["stall_seconds"]:
                         key = (run_id, state.get("last_activity_at"))
                         if key not in warned:
                             event(batch, "疑似停滞", state, f"No activity; worker still monitored. logs={path.parent / 'logs'}")
                             warned.add(key)
-                if stop.is_set():
+                state_records = manifest['runs'] if attempt_limit or manifest.get("ablation") else records
+                run_states = {row['run_id']: read_json(Path(row['directory']) / 'experiment.json')
+                              for row in state_records}
+                if attempt_limit:
+                    skip_passed_module_attempts(batch, run_states.values())
+                if manifest.get("ablation"):
+                    from .ablation import eligible_runs
+                    runnable = eligible_runs(manifest, run_states, run_ids=run_ids, parallel_groups=parallel_ablation)
+                if stop.is_set() or pause_reason:
+                    shutdown_reason = "Batch paused due to a model connection failure" if pause_reason else "Scheduler cancelled"
+                    if pause_reason:
+                        event(batch, "批次暂停", None, pause_reason)
                     for process, path, _ in active.values():
                         if process.poll() is None:
                             process.send_signal(signal.SIGTERM)
@@ -325,39 +516,60 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
                         try:
                             process.wait(timeout=10)
                         except subprocess.TimeoutExpired:
-                            terminate_tree(process_identity(process.pid))
+                            terminate_tree(process.identity if isinstance(process, AdoptedWorker) else process_identity(process.pid))
                             process.wait()
                         log.close()
                         state = read_json(path)
                         if state["execution_status"] in ACTIVE:
-                            state.update(execution_status="interrupted", reason="Scheduler cancelled", ended_at=time.time())
+                            state.update(execution_status="interrupted", reason=shutdown_reason, ended_at=time.time())
                             atomic_json(path, state)
-                        event(batch, "实验中断", state, f"Scheduler cancelled; logs={path.parent / 'logs'}")
-                    for record in records:
-                        path = Path(record["directory"]) / "experiment.json"
-                        state = read_json(path)
-                        if state["execution_status"] == "queued":
-                            state.update(execution_status="cancelled", reason="Cancelled before launch")
-                            atomic_json(path, state)
+                        event(batch, "实验中断", state, f"{shutdown_reason}; logs={path.parent / 'logs'}")
+                    if not pause_reason:
+                        for record in records:
+                            path = Path(record["directory"]) / "experiment.json"
+                            state = read_json(path)
+                            if state["execution_status"] == "queued":
+                                state.update(execution_status="cancelled", reason="Cancelled before launch")
+                                atomic_json(path, state)
                     break
-                counts = Counter(read_json(path)["task"] for _, path, _ in active.values())
+                counts = Counter(concurrency_key(run_states[run_id]) for run_id in active)
+                active_modules = {module_key(run_states[run_id]) for run_id in active} if attempt_limit else set()
+                eligible_records = records
+                if manifest.get("ablation"):
+                    eligible_records = [record for record in records if record["run_id"] in runnable]
+                if round_robin:
+                    # Use the whole batch so a partial resume cannot jump over a queued or active earlier round.
+                    current_round = min(
+                        (state["repeat"] for run_id, state in run_states.items()
+                         if run_id in active or state["execution_status"] in ACTIVE | {"queued"}
+                         or (state["execution_status"] == "cancelled" and not state.get("started_at"))),
+                        default=None,
+                    )
+                    eligible_records = [record for record in records if record["repeat"] == current_round]
                 ordered_task = None
-                if manifest.get("task_order"):
-                    unfinished = set(counts) | {record["task"] for record in records
-                                               if read_json(Path(record["directory"]) / "experiment.json")["execution_status"] in ACTIVE | {"queued"}}
+                if manifest.get("task_order") and not round_robin:
+                    unfinished = {run_states[run_id]["task"] for run_id in active} | {
+                        record["task"] for record in eligible_records
+                        if run_states[record['run_id']]['execution_status'] in ACTIVE | {'queued'}}
                     ordered_task = next((name for name in manifest["task_order"] if name in unfinished), None)
                 pending = False
-                for record in records:
+                for record in eligible_records:
                     path = Path(record["directory"]) / "experiment.json"
-                    state = read_json(path)
+                    state = run_states[record['run_id']]
                     if state["execution_status"] != "queued":
                         continue
+                    key = module_key(state)
+                    if key in affected_modules:
+                        continue
                     pending = True
-                    if manifest.get("task_order") and state["task"] != ordered_task:
+                    if key in active_modules:
+                        continue
+                    if ordered_task is not None and state["task"] != ordered_task:
                         continue
                     if manifest.get("max_active_runs") is not None and len(active) >= manifest["max_active_runs"]:
                         continue
-                    if counts[state["task"]] >= manifest["concurrency_per_task"]:
+                    slot = concurrency_key(state)
+                    if counts[slot] >= manifest["concurrency_per_task"]:
                         continue
                     now = time.time()
                     state.update(execution_status="starting", started_at=state.get("started_at") or now,
@@ -378,7 +590,9 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
                         event(batch, "实验中断", state, state["reason"])
                         continue
                     active[state["run_id"]] = (process, path, log)
-                    counts[state["task"]] += 1
+                    counts[slot] += 1
+                    if attempt_limit:
+                        active_modules.add(key)
                     event(batch, "实验启动", state, f"workspace={path.parent / 'workspace'}")
                 write_summary(batch)
                 if not active and not pending:
@@ -387,24 +601,35 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
         except BaseException:
             stop.set()
             for process, _, log in active.values():
-                if process.poll() is None:
+                if not isinstance(process, AdoptedWorker) and process.poll() is None:
                     terminate_tree(process_identity(process.pid), grace=1)
                     process.wait()
                 log.close()
             raise
         finally:
             controller.update(status="cancelled" if stop.is_set() else "finished", heartbeat_at=time.time())
+            if pause_reason:
+                controller.update(status="paused", pause_reason=pause_reason)
             atomic_json(batch / "controller.json", controller)
             states = write_summary(batch)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
         if stop.is_set():
             return 130
+        if pause_reason or affected_modules:
+            return 1
+        if attempt_limit:
+            return 0 if all(row['status'] == 'pass' for row in module_results(states, attempt_limit)) else 1
+        if manifest.get("ablation"):
+            from .ablation import results
+            return int(any(row["status"] != "pass" for row in results(states)))
         return 0 if all(s["execution_status"] == "completed" and s["evaluation_status"] == "pass" for s in states) else 1
 
 
-def _activity(directory: Path) -> float:
-    paths = [directory / "process.md", *list((directory / "logs").glob("*"))]
+def _activity(directory: Path, *, include_logs: bool = True) -> float:
+    paths = [directory / "process.md"]
+    if include_logs:
+        paths.extend((directory / "logs").glob("*"))
     for extension in ("*.v", "*.sv", "*.vh", "*.svh"):
         paths.extend((directory / "workspace").rglob(extension))
     latest = 0.0
@@ -417,7 +642,8 @@ def _activity(directory: Path) -> float:
 
 
 def run_process(command: list[str], *, state: dict, path: Path, environment: dict, stdin: str | None,
-                stop: threading.Event, timeout: float | None, prefix: str, secrets: list[str]) -> tuple[int, str]:
+                stop: threading.Event, timeout: float | None, prefix: str, secrets: list[str],
+                model_connection=None) -> tuple[int, str]:
     directory = Path(state["directory"])
     process = subprocess.Popen(command, cwd=directory / "workspace", env=environment, start_new_session=True,
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -426,17 +652,25 @@ def run_process(command: list[str], *, state: dict, path: Path, environment: dic
     threads = []
     stream_activity = [time.time()]
 
-    def tee(source, target):
+    def tee(source, target, observe):
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         carry = ""
+        pending_line = ""
         longest = max((len(secret) for secret in secrets), default=1)
         with target.open("a" if state.get("resume_count") else "w", encoding="utf-8") as stream:
             while True:
                 chunk = os.read(source.fileno(), 8192)
                 if not chunk:
                     break
-                stream_activity[0] = time.time()
-                carry += decoder.decode(chunk)
+                decoded = decoder.decode(chunk)
+                if model_connection is None:
+                    stream_activity[0] = time.time()
+                elif observe:
+                    lines = (pending_line + decoded).split("\n")
+                    pending_line = lines.pop()
+                    for line in lines:
+                        observe(line)
+                carry += decoded
                 cut = max(0, len(carry) - longest + 1)
                 # Retain a complete secret that overlaps the chunk boundary.
                 for secret in secrets:
@@ -449,11 +683,15 @@ def run_process(command: list[str], *, state: dict, path: Path, environment: dic
                 stream.write(redact(carry[:cut], secrets))
                 carry = carry[cut:]
                 stream.flush()
-            stream.write(redact(carry + decoder.decode(b"", final=True), secrets))
+            final = decoder.decode(b"", final=True)
+            if observe and pending_line:
+                observe(pending_line + final)
+            stream.write(redact(carry + final, secrets))
         source.close()
 
     for source, name in ((process.stdout, "stdout"), (process.stderr, "stderr")):
-        thread = threading.Thread(target=tee, args=(source, directory / "logs" / f"{prefix}{name}.log"), daemon=True)
+        observe = model_connection.observe_stdout if model_connection is not None and name == "stdout" else None
+        thread = threading.Thread(target=tee, args=(source, directory / "logs" / f"{prefix}{name}.log", observe), daemon=True)
         thread.start()
         threads.append(thread)
     if stdin is not None:
@@ -465,16 +703,21 @@ def run_process(command: list[str], *, state: dict, path: Path, environment: dic
     started = time.monotonic()
     reason = ""
     known = {}
-    budget_dir = Path(state["repair_budget_dir"]) if state.get("repair_budget_dir") and not prefix else None
+    native_repair = prefix == "repair_" and state.get("ablation_phase") == "codex_repair"
+    budget_dir = Path(state["repair_budget_dir"]) if state.get("repair_budget_dir") and (not prefix or native_repair) else None
     try:
         while process.poll() is None:
             for child in descendants(process.pid):
                 known[(child["pid"], child.get("start_ticks"))] = child
-            state.update(heartbeat_at=time.time(), last_activity_at=max(state.get("last_activity_at", 0), _activity(directory), stream_activity[0]),
+            progress, failure = model_connection.snapshot() if model_connection is not None else (stream_activity[0], None)
+            state.update(heartbeat_at=time.time(), last_activity_at=max(
+                state.get("last_activity_at", 0), _activity(directory, include_logs=model_connection is None), progress),
                          descendants=list(known.values()))
             if budget_dir:
                 from .repair_budget import summary as budget_summary, stop_required
                 state.update(budget_summary(budget_dir))
+                if native_repair:
+                    state["repair_budget_used"] = state["repair_rounds_used"]
             atomic_json(path, state)
             environment_error = read_json(directory / "verification/requests/environment_error.json", {}) if state.get("task_level") == "module" else {}
             if environment_error:
@@ -484,6 +727,11 @@ def run_process(command: list[str], *, state: dict, path: Path, environment: dic
                 break
             if stop.is_set() or timeout is not None and time.monotonic() - started >= timeout:
                 reason = "interrupted" if stop.is_set() else "timed_out"
+                terminate_tree(state["agent_identity"])
+                break
+            if failure:
+                state["model_connection_failure"] = failure
+                reason = "interrupted"
                 terminate_tree(state["agent_identity"])
                 break
             if budget_dir and stop_required(budget_dir):
@@ -501,9 +749,17 @@ def run_process(command: list[str], *, state: dict, path: Path, environment: dic
                 terminate_tree(identity, grace=0.2)
         for thread in threads:
             thread.join(timeout=5)
+    if model_connection is not None and not reason:
+        progress, failure = model_connection.snapshot(exited_with_error=process.returncode != 0)
+        state["last_activity_at"] = max(state.get("last_activity_at", 0), progress)
+        if failure:
+            state["model_connection_failure"] = failure
+            reason = "interrupted"
     if budget_dir:
         from .repair_budget import summary as budget_summary, stop_required
         state.update(budget_summary(budget_dir))
+        if native_repair:
+            state["repair_budget_used"] = state["repair_rounds_used"]
         if not reason and stop_required(budget_dir):
             reason = "repair_budget_exhausted"
     return process.returncode, reason
@@ -562,6 +818,18 @@ def native_result(state: dict, secrets: list[str]) -> None:
             planning_repair_requests=sum(v.get("content_repair_requests", 0) for v in planning),
             generation_api_attempts=sum(v.get("api_attempts", 0) for v in generation),
             fragment_repair_requests=metrics.get("stage5_codegen", {}).get("content_repair_requests", 0))
+        if state["agent"] == "zerorepo" and state.get("planning_version") == PLANNING_VERSION:
+            counts = Counter()
+            for file in (metrics_path.parent / "state/execution").glob("*.json"):
+                node = read_json(file, {})
+                if node.get("stage") == "stage5_codegen":
+                    progress = node.get("fragment_progress", {})
+                    for field in ("lookup_requests", "code_candidates", "compiler_checks", "reasoning_retry_used"):
+                        counts[field] += progress.get(field, 0)
+            state.update(fragment_lookup_requests=counts["lookup_requests"],
+                         fragment_code_candidates=counts["code_candidates"],
+                         fragment_compiler_checks=counts["compiler_checks"],
+                         fragment_reasoning_retries=counts["reasoning_retry_used"])
 
 
 def elapsed_seconds(state: dict) -> float:
@@ -570,14 +838,21 @@ def elapsed_seconds(state: dict) -> float:
         0, time.time() - state.get("segment_started_at", state["started_at"]))
 
 
-def failure_diagnostic(directory: Path, secrets: list[str]) -> str:
-    """Put a useful child error in the terminal/summary instead of only exit=1."""
+def attempt_timeout(manifest: dict, state: dict) -> float | None:
+    if manifest.get("ours_timeout_disabled") and state.get("ablation_group") == "ours_full":
+        return None
+    return manifest["timeout_seconds"]
+
+
+def failure_diagnostic(directory: Path, secrets: list[str], log_offsets: dict[str, int] | None = None) -> str:
+    """Summarize the current agent segment while retaining earlier log entries."""
+    log_offsets = log_offsets or {}
     for name in ("stderr.log", "stdout.log"):
         path = directory / "logs" / name
         if not path.is_file():
             continue
         with path.open("rb") as stream:
-            stream.seek(max(0, path.stat().st_size - 32768))
+            stream.seek(max(log_offsets.get(name, 0), path.stat().st_size - 32768))
             lines = stream.read().decode("utf-8", "replace").splitlines()
         errors = [line.split("[ERROR]", 1)[1].strip() for line in lines if "[ERROR]" in line]
         useful = [line for line in errors if line not in {
@@ -607,11 +882,40 @@ def worker(path: Path) -> int:
         config = load_config(Path(state["config"]))
         _, credentials = protect_config(config)
         secrets = list(credentials.values())
+        if state.get("ablation_group"):
+            from .ablation import set_repair_budget
+            public = directory / "input/rtl_dataset" / state["task"]
+            if tree_fingerprint(public) != state["public_input_fingerprint"]:
+                raise ValueError("Frozen ablation task inputs changed")
+            set_repair_budget(state, config)
         if state.get("task_level") == "module" and not state.get("repair_budget_dir"):
             attach_module_budget(state, Path(state["config"]).parent)
             atomic_json(path, state)
-        launch = adapters.prepare(state, config)
+        elif state.get("ablation_group") == "codex_full" and not state.get("repair_budget_dir"):
+            attach_repo_codex_budget(state, Path(state["config"]).parent)
+            atomic_json(path, state)
         resume_final = state.get("resume_phase") == "final_verification"
+        upgrade_source = Path(state["upgrade_source_rtl"]) if state.get("upgrade_source_rtl") else None
+        if upgrade_source and (resume_final or not state.get("upgrade_rtl_installed")):
+            if tree_fingerprint(upgrade_source) != state["upgrade_source_rtl_fingerprint"]:
+                raise ValueError("Original submitted RTL checkpoint changed")
+            if not resume_final:
+                generated = directory / "workspace/generate/rtl"
+                prior = directory / "workspace/generate/rtl_before_upgrade"
+                if not prior.exists():
+                    generated.rename(prior)
+                shutil.copytree(upgrade_source, generated, dirs_exist_ok=True)
+                if tree_fingerprint(generated) != state["upgrade_source_rtl_fingerprint"]:
+                    raise ValueError("Cannot restore exact original RTL checkpoint")
+                state["upgrade_rtl_installed"] = True
+                atomic_json(path, state)
+        launch = adapters.prepare(state, config)
+        from zerorepo.rtl_impl.reference_isolation import ENVIRONMENT_FLAG
+        isolation = launch["env"].get(ENVIRONMENT_FLAG)
+        if isolation:
+            if state.get("reference_isolation") != isolation and (state.get("resume_from") or state.get("in_place_resume")):
+                state["inherited_checkpoint_without_isolation"] = True
+            state["reference_isolation"] = isolation
         state.update(command=launch["command"], unmapped_parameters=launch["unmapped_parameters"],
                      llm=protect_config(config["llm"])[0], execution_status="running",
                      phase="final_verification" if resume_final else "agent")
@@ -619,22 +923,38 @@ def worker(path: Path) -> int:
         if stop.is_set():
             state.update(execution_status="interrupted", reason="Cancelled before agent launch")
             return 130
-        budget = manifest["timeout_seconds"]
+        budget = attempt_timeout(manifest, state)
         remaining = None if budget is None else max(0, budget - elapsed_seconds(state))
         if remaining == 0:
             state.update(execution_status="timed_out", reason="Time limit reached before agent launch")
             return 1
-        if state.get("repair_budget_dir"):
+        if state.get("task_level") == "module" and state.get("repair_budget_dir"):
             from .verification_service import ModuleVerificationService
             verification_service = ModuleVerificationService(state, launch["env"]).start()
         from .repair_budget import stop_required
+        log_offsets = {}
         if resume_final:
-            code, reason = state.get("exit_code", 0), ""
+            code, reason = (0 if upgrade_source else state.get("exit_code", 0)), ""
         elif state.get("repair_budget_dir") and stop_required(Path(state["repair_budget_dir"])):
             code, reason = 0, "repair_budget_exhausted"
+        elif state.get("ablation_group") and state["ablation_group"] != "codex_full":
+            from .ablation import run_stages
+            code, reason = run_stages(state, path, manifest, config, launch, stop, secrets)
         else:
-            code, reason = run_process(launch["command"], state=state, path=path, environment=launch["env"],
-                stdin=launch["stdin"], stop=stop, timeout=remaining, prefix="", secrets=secrets)
+            if state.get("resume_count"):
+                for name in ("stderr.log", "stdout.log"):
+                    log = directory / "logs" / name
+                    if log.is_file():
+                        log_offsets[name] = log.stat().st_size
+            with ExitStack() as resources:
+                command, environment = launch['command'], launch['env']
+                model_connection = None
+                if state['agent'] == 'codex':
+                    from .native_codex import isolated_experiment
+                    command, environment, model_connection = resources.enter_context(isolated_experiment(state, config, launch))
+                code, reason = run_process(command, state=state, path=path, environment=environment,
+                    stdin=launch["stdin"], stop=stop, timeout=remaining, prefix="", secrets=secrets,
+                    model_connection=model_connection)
         if verification_service:
             verification_service.close()
             verification_service = None
@@ -642,7 +962,7 @@ def worker(path: Path) -> int:
                 reason = "repair_budget_exhausted"
         if stop.is_set() and not reason:
             reason = "interrupted"
-        if state.get("task_level") == "module" or state.get("planning_version") == PLANNING_VERSION:
+        if not resume_final and (state.get("task_level") == "module" or state.get("planning_version") == PLANNING_VERSION):
             infrastructure = (read_json(directory / "workspace/plan/state/module_environment_error.json", {}) or
                               read_json(directory / "verification/requests/environment_error.json", {}))
             if infrastructure:
@@ -650,27 +970,38 @@ def worker(path: Path) -> int:
                 state["verification_environment_error"] = infrastructure
         state.update(exit_code=code)
         native_result(state, secrets)
-        if state["agent"] == "zerorepo":
+        if state["agent"] == "zerorepo" and not state.get("ablation_group"):
             generated = directory / "workspace/generate/rtl"
             if generated.is_dir():
                 shutil.copytree(generated, directory / "workspace/rtl", dirs_exist_ok=True)
         budget_stop = reason == "repair_budget_exhausted"
         if budget_stop:
             state.update(execution_status="repair_budget_exhausted", stop_reason=reason,
-                         reason="Module repair budget exhausted; independently verifying the last permitted candidate")
+                         reason="Repair budget exhausted; independently verifying the last permitted candidate")
+        elif failure := state.get("model_connection_failure"):
+            http = f" (HTTP {failure['http_status']})" if failure.get("http_status") is not None else ""
+            state.update(execution_status="interrupted", stop_reason="model_connection_failure", failure_phase="model_connection",
+                         reason=f"Codex model connection: {failure['kind']}{http}; "
+                                f"consecutive failures={failure['consecutive_failures']}. Resume the same attempt.")
         elif reason or code < 0:
             state.update(execution_status=reason or "interrupted", reason=f"Agent stopped: exit={code}")
-            if state.get("verification_environment_error"):
-                state.update(evaluation_status="tool_error", reason="Verification environment interrupted: " +
-                             state["verification_environment_error"].get("message", "unknown environment error"))
+            if infrastructure := state.get("verification_environment_error"):
+                label = {"model_transport": "Model API connection", "model_reasoning_timeout": "Model request"}.get(
+                    infrastructure.get("kind"), "Verification environment")
+                state.update(evaluation_status="tool_error", reason=f"{label} interrupted: " +
+                             infrastructure.get("message", "unknown environment error"))
         else:
             state.update(execution_status="completed" if code == 0 else "error", reason="" if code == 0 else f"Agent exited with code {code}")
             if code != 0:
-                diagnostic = failure_diagnostic(directory, secrets)
+                diagnostic = failure_diagnostic(directory, secrets, log_offsets)
                 if diagnostic:
                     state["reason"] += ": " + diagnostic
-            if state.get("native_status") == "error":
+            if state.get("native_status") == "error" and not resume_final:
                 state.update(execution_status="error", reason="CLI reported a failed model turn; see logs/final_message.txt and stdout.log")
+        if state.get("ablation_tool_error"):
+            state.update(execution_status="error", evaluation_status="tool_error", reason=state["ablation_tool_error"])
+        elif state.get("ablation_design_failure"):
+            state.update(execution_status="error", evaluation_status="fail", reason=state["ablation_design_failure"])
         # Never turn a normal CLI exit into a functional PASS without a fresh,
         # independent original-oracle check of a frozen final RTL snapshot.
         rtl_dir = directory / "workspace/rtl"
@@ -678,18 +1009,29 @@ def worker(path: Path) -> int:
             previous_final = Path(state.get("final_verification_directory", str(directory / "verification/final"))) / "rtl"
             if previous_final.is_dir():
                 rtl_dir = previous_final
+            elif upgrade_source:
+                rtl_dir = upgrade_source
         if budget_stop:
             from .repair_budget import freeze_final
             rtl_dir = freeze_final(Path(state["repair_budget_dir"]), rtl_dir)
+        if state.get("ablation_group") and rtl_dir.is_symlink():
+            state.update(execution_status="error", evaluation_status="fail", failure_phase="generation",
+                         reason="RTL output directory must be part of this attempt")
+            return 1
         has_rtl = any(p.is_file() for suffix in ("*.v", "*.sv") for p in rtl_dir.rglob(suffix))
         if not has_rtl:
-            state["failure_phase"] = "startup" if code != 0 else "generation"
+            if not state.get("model_connection_failure") and not state.get("failure_phase"):
+                state["failure_phase"] = "startup" if code != 0 else "generation"
             if state["execution_status"] == "completed":
                 state.update(execution_status="error", reason="Agent exited without producing RTL; verification was not run")
-        if (not reason or budget_stop) and not stop.is_set() and has_rtl:
+                if state.get("ablation_group"):
+                    state["evaluation_status"] = "fail"
+        if (not reason or budget_stop) and not stop.is_set() and has_rtl and not (
+                state.get("ablation_design_failure") or state.get("ablation_tool_error")):
             state["phase"] = "final_verification"
             final = directory / "verification/final"
-            final_source = rtl_dir
+            frozen_ablation = directory / "artifacts/final_rtl"
+            final_source = frozen_ablation if state.get("ablation_group") and frozen_ablation.is_dir() else rtl_dir
             if resume_final:
                 previous_final = Path(state.get("final_verification_directory", str(final))) / "rtl"
                 if previous_final.is_dir():
@@ -707,8 +1049,8 @@ def worker(path: Path) -> int:
             state["execution_status"] = "verifying"
             atomic_json(path, state)
             remaining = None
-            if manifest["timeout_seconds"] is not None:
-                remaining = max(0, manifest["timeout_seconds"] - elapsed_seconds(state))
+            if budget is not None:
+                remaining = max(0, budget - elapsed_seconds(state))
             _, verification_reason = run_process([state["python"], str(SCRIPT), "_verify", state.get("final_task_descriptor", state["task_descriptor"]),
                 str(final / "rtl"), str(output)], state=state, path=path, environment=launch["env"], stdin=None,
                 stop=stop, timeout=remaining, prefix="verification_", secrets=secrets)
@@ -716,6 +1058,11 @@ def worker(path: Path) -> int:
             state.update(execution_status=verification_reason or execution_status,
                          evaluation_status=evaluation.get("status", "tool_error"),
                          evaluation_file=str(output / "evaluation.json"))
+            if state.get("ablation_group"):
+                state["final_rtl_fingerprint"] = tree_fingerprint(final / "rtl")
+                if evaluation.get("status") != "pass":
+                    state["failure_phase"] = "final_verification"
+                    state["reason"] = evaluation.get("message", state.get("reason", ""))
             if state.get("task_level") == "module" and evaluation.get("status") == "tool_error":
                 state.update(execution_status="interrupted", reason="Final verification environment error: " + evaluation.get("message", ""))
             if verification_reason:
@@ -729,17 +1076,31 @@ def worker(path: Path) -> int:
                     state.update(execution_status="completed" if passed else "repair_budget_exhausted",
                                  stop_reason="repair_budget_exhausted",
                                  reason="Last permitted candidate passed independent verification" if passed
-                                        else "Module repair budget exhausted; last permitted candidate did not pass independent verification")
+                                        else "Repair budget exhausted; last permitted candidate did not pass independent verification")
         history = directory / "verification/history/calls.jsonl"
         if history.is_file():
             calls = history.read_text().splitlines()
             state["verification_calls"] = len(calls)
-            if calls:
+            if calls and state.get("ablation_group") in {None, "codex_full"}:
                 state["initial_evaluation_status"] = json.loads(calls[0]).get("status")
                 if state.get("task_level") == "module":
                     initial = [json.loads(line) for line in calls if json.loads(line).get("candidate_index") == 0]
                     state["initial_evaluation_status"] = next((r["status"] for r in initial if r.get("status") in {"pass", "fail"}),
                                                               state["initial_evaluation_status"])
+        handoff = read_json(directory / "workspace/generate/metadata/handoff" / f"{state.get('top_module')}.json", {})
+        if handoff:
+            state.update(first_assembly_compile_status=handoff["compile_status"],
+                         first_assembly_missing_fragments=handoff["missing"])
+        if state.get("repair_budget_dir"):
+            entries = read_json(Path(state["repair_budget_dir"]) / "budget.json", {}).get("entries", [])
+            if entries and entries[0].get("evidence_dir"):
+                initial = read_json(Path(entries[0]["evidence_dir"]) / "evaluation.json", {})
+                state.update(initial_failure_kind=initial.get("failure_kind"),
+                             initial_simulation_samples=initial.get("samples"),
+                             initial_simulation_mismatches=initial.get("mismatches"))
+    except RelayConfigurationError as exc:
+        state.update(execution_status="interrupted", stop_reason="model_connection_failure", failure_phase="model_connection",
+                     model_connection_failure={"kind": "local_proxy_configuration"}, reason=str(exc))
     except Exception as exc:
         state.update(execution_status="interrupted" if stop.is_set() else "error",
                      reason=redact(f"{type(exc).__name__}: {exc}", secrets))
@@ -747,6 +1108,9 @@ def worker(path: Path) -> int:
         if verification_service:
             verification_service.close()
         state.update(ended_at=time.time(), heartbeat_at=time.time())
+        if state.get("ablation_group"):
+            from .ablation import finalize_state
+            finalize_state(state)
         state["duration_seconds"] = round(elapsed_seconds(state), 3)
         if state["execution_status"] not in ACTIVE | {"interrupted"}:
             state["phase"] = "finished"

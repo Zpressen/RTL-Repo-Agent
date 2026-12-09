@@ -17,6 +17,7 @@ from zerorepo.config.paths import realbench_root
 from .adapters import prepare
 from .common import ACTIVE, ROOT, config_fingerprint, is_alive, protect_config, read_json, redact, slug, atomic_json
 from .config import BUILTINS, discover_tasks, load_config, preflight, python_binary
+from .module_attempts import MAX_ATTEMPTS, module_results
 from .runner import batch_states, controller_lock, create_batch, event, make_attempt, schedule, worker, write_summary
 from .resuming import resume_source, validate_resume_config
 from .verification import verify
@@ -30,10 +31,14 @@ def parser() -> argparse.ArgumentParser:
     listing.add_argument("--benchmark", choices=("rtl_dataset", "realbench"), default="rtl_dataset")
     listing.add_argument("--config", type=Path)
     run = sub.add_parser("run", help="创建并执行新批次")
-    run.add_argument("--tasks", nargs="+", required=True, help="任务名或 all；RealBench 支持 SDC/AES/E203 顶层名和设计族顺序任务组，module:<模块名> 仅测单模块")
-    run.add_argument("--agents", nargs="+", default=["zerorepo"])
-    run.add_argument("--repeats", type=int, default=1)
-    run.add_argument("--concurrency-per-task", type=int, default=1, choices=range(1, 6))
+    run.add_argument("--tasks", nargs="+", help="任务名或 all；仓库消融默认使用五项系统任务；RealBench 支持 module:<模块名>")
+    run.add_argument("--agents", nargs="+")
+    run.add_argument("--ablation", choices=("repo",), help="顺序执行仓库级 RTL 的四组消融实验")
+    run.add_argument("--repeats", type=int, help="仓库消融最多尝试 2 次，首个终验通过后结束；模块实验默认最多 5 次；普通系统实验默认 1 次")
+    run.add_argument("--round-robin", action="store_true",
+                     help="RealBench 按模块顺序逐轮填充并发位置，每轮完成后才启动下一轮，跳过已通过项")
+    run.add_argument("--concurrency-per-task", type=int, default=1, choices=range(1, 6),
+                     help="同一任务的并发上限；模块级实验中，同一 Agent 的多次尝试串行")
     run.add_argument("--dataset", type=Path)
     run.add_argument("--benchmark", choices=("rtl_dataset", "realbench"), default="rtl_dataset")
     run.add_argument("--rtl-flow", choices=("repo", "module"), default="repo",
@@ -61,7 +66,11 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--run-ids", nargs="+", help="resume 默认仅继续未完成项；retry 默认重做所有未通过项")
             command.add_argument("--config", type=Path, help="默认重读原 YAML；批次继续和 retry 须保持配置一致，resume --checkpoint 可调整生成/请求预算")
             if action == "resume":
+                command.add_argument("--parallel-ablation", action="store_true", help="并行调度 --run-ids 选中的仓库消融任务，组内重试仍按顺序")
                 command.add_argument("--checkpoint", action="store_true", help="显式使用旧 ZeroRepo 检查点复制模式，在新 attempt 中继续")
+                command.add_argument("--upgrade-planner", action="store_true", help="在原 attempt 和预算内升级受支持的 ZeroRepo 批次，包括仓库消融的片段兜底升级")
+                command.add_argument("--no-ours-timeout", action="store_true", help="取消仓库消融中 ours_full 的整次实验限时，继续可恢复的超时 attempt")
+                command.add_argument("--replay-debug", action="store_true", help="从调试前最后一份含目标模块的 RTL 创建独立批次，仅重跑调试和复验")
                 command.add_argument("--dry-run", action="store_true", help="仅检查续跑来源和配置，展示计划；不复制工件或调用模型")
         else:
             command.add_argument("--json", action="store_true")
@@ -73,6 +82,8 @@ def parser() -> argparse.ArgumentParser:
     internal.add_argument("descriptor", type=Path)
     internal.add_argument("rtl", type=Path)
     internal.add_argument("output", type=Path)
+    internal = sub.add_parser("_ablation_repair", help=argparse.SUPPRESS)
+    internal.add_argument("state", type=Path)
     sub._choices_actions = [choice for choice in sub._choices_actions if not choice.dest.startswith("_")]
     return cli
 
@@ -92,15 +103,46 @@ def positive(value: float | None, name: str) -> None:
 
 
 def show_status(batch: Path, as_json: bool) -> tuple[dict, list[dict]]:
+    from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, PLANNING_VERSION
+
     manifest, states = batch_states(batch)
+    controller = read_json(batch / "controller.json", {})
+    paused = controller.get("status") == "paused"
+    limit = manifest.get('module_attempt_limit')
+    results = module_results(states, limit) if limit else []
+    ablation_results = []
+    if manifest.get("ablation"):
+        from .ablation import results as summarize_ablation
+        ablation_results = summarize_ablation(states)
     # Workers survive a lost scheduler; regenerate reports from their latest
     # records so an independent watch also keeps JSON/CSV results up to date.
-    if manifest.get('planning_version') == 'planning_compact_v1':
+    if manifest.get('planning_version') == PLANNING_VERSION and (
+            manifest.get('rtl_flow') != 'module' or manifest.get('rtl_flow_version') == MODULE_FLOW_VERSION):
         write_summary(batch)
     if as_json:
-        print(json.dumps({"batch_id": manifest["batch_id"], "runs": states}, ensure_ascii=False), flush=True)
+        report = {"batch_id": manifest["batch_id"], "runs": states}
+        if manifest.get("round_robin"):
+            report["round_robin"] = True
+        if paused:
+            report.update(controller_status="paused", pause_reason=controller["pause_reason"])
+        if limit:
+            report.update(module_attempt_limit=limit, module_results=results)
+        if ablation_results:
+            report.update(ablation=manifest["ablation"], ablation_groups=manifest["ablation_groups"],
+                          ablation_attempt_limit=manifest["ablation_attempt_limit"], ablation_results=ablation_results)
+        print(json.dumps(report, ensure_ascii=False), flush=True)
     else:
         print(f"Batch: {manifest['batch_id']} | model={manifest['model']} | rtl-flow={manifest.get('rtl_flow', 'repo')} | planning={manifest.get('planning_version', 'legacy')} | total={len(states)}", flush=True)
+        if manifest.get("round_robin"):
+            print("Schedule: ordered rounds", flush=True)
+        if paused:
+            print(f"[批次暂停] {controller['pause_reason']}", flush=True)
+        for result in ablation_results:
+            print(f"[消融结果] {result['group']} / {result['task']} {result['status']} "
+                  f"尝试 {result['attempts_started']}/{result['attempt_limit']}", flush=True)
+        for result in results:
+            print(f"[模块结果] {result['task']} / {result['agent']} {result['status']} "
+                  f"尝试 {result['attempts_started']}/{result['attempt_limit']} 跳过 {result['skipped_attempts']}", flush=True)
         for state in states:
             warning_names = {"controller_lost": "[调度器失联]", "stalled": "[疑似停滞]",
                              "worker_heartbeat_stale": "[Worker 心跳过期]", "controller_heartbeat_stale": "[调度器心跳过期]"}
@@ -112,7 +154,8 @@ def show_status(batch: Path, as_json: bool) -> tuple[dict, list[dict]]:
                   f"{state['execution_status']} / {state['evaluation_status']}{budget} {warning} {state.get('reason', '')}", flush=True)
             if alert or warning or state["execution_status"] == "blocked":
                 print(f"  logs: {Path(state['directory']) / 'logs'}", flush=True)
-        print(f"Summary: {batch / 'summary.csv'}", flush=True)
+        summary_path = batch / ('summary.json' if limit else 'summary.csv')
+        print(f"Summary: {summary_path}", flush=True)
     return manifest, states
 
 
@@ -140,23 +183,36 @@ def dry_run(args, config, tasks, report) -> int:
                 except (ValueError, KeyError) as exc:
                     command = []
                     errors.append(str(exc))
-                previews.append({"run_id": state["run_id"], "task": name, "rtl_flow": state["rtl_flow"], "directory": str(directory), "command": command, "errors": errors})
+                previews.append({"run_id": state["run_id"], "task": name, "repeat": repeat, "rtl_flow": state["rtl_flow"], "directory": str(directory), "command": command, "errors": errors})
     if args.task_order:
         rank = {name: i for i, name in enumerate(args.task_order)}
-        previews.sort(key=lambda row: rank[row["task"]])
-    from zerorepo.rtl_impl.planning_version import PLANNING_VERSION
+        if args.round_robin:
+            previews.sort(key=lambda row: (row["repeat"], rank[row["task"]]))
+        else:
+            previews.sort(key=lambda row: rank[row["task"]])
+    from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, PLANNING_VERSION
+    modules = args.benchmark == 'realbench'
+    per_task_parallel = min(args.concurrency_per_task, len(args.agents)) if modules else args.concurrency_per_task
+    parallel_tasks = 1 if args.task_order and not args.round_robin else len(tasks)
     result = {"planning_version": PLANNING_VERSION, "model": config["llm"]["model"], "total": len(previews),
               "rtl_flow": args.rtl_flow,
+              "rtl_flow_version": MODULE_FLOW_VERSION if args.rtl_flow == 'module' else 'repo',
               "benchmark": args.benchmark, "task_level": "module" if args.benchmark == "realbench" else "system",
               "concurrency_per_task": args.concurrency_per_task,
               "task_order": args.task_order,
               "max_active_runs": args.max_active_runs,
-              "maximum_total_concurrency": min(len(previews), (1 if args.task_order else len(tasks)) * args.concurrency_per_task,
+              "maximum_total_concurrency": min(len(previews), parallel_tasks * per_task_parallel,
                                                args.max_active_runs or len(previews)),
               "preflight": report, "runs": previews}
+    if modules:
+        result.update(module_attempt_limit=args.repeats, stop_after_first_pass=True)
+    if args.round_robin:
+        result["round_robin"] = True
     text = json.dumps(result, ensure_ascii=False, indent=2) if args.json else (
         f"Dry run: model={result['model']} experiments={len(previews)} "
         f"concurrency-per-task={args.concurrency_per_task}\n"
+        + (f"Module attempt limit: {args.repeats}; stop after first final verification pass\n" if modules else "")
+        + ("Schedule: ordered rounds\n" if args.round_robin else "")
         + ("Module order: " + " -> ".join(args.task_order) + "\n" if args.task_order else "") + "\n".join(
             f"{row['run_id']}\n  output: {row['directory']}\n  command: {shlex.join(row['command'])}\n"
             + ("  BLOCKED: " + "; ".join(row["errors"]) if row["errors"] else "  READY") for row in previews))
@@ -171,6 +227,11 @@ def retry(args) -> int:
     require_batch_version(read_json(batch / "manifest.json"))
     with controller_lock(batch):
         manifest, states = batch_states(batch)
+        if limit := manifest.get('module_attempt_limit'):
+            if not resuming and not args.run_ids and all(row['status'] == 'pass' for row in module_results(states, limit)):
+                print('All module and agent combinations have a verified pass.')
+                return 0
+            raise ValueError('This batch uses a fixed module attempt limit. Use resume to continue its remaining attempts.')
         controller = read_json(batch / "controller.json", {})
         if is_alive(controller.get("identity")) and controller.get("status") == "running":
             raise ValueError("Batch scheduler is still running; monitor it with watch")
@@ -264,6 +325,9 @@ def main(argv=None) -> int:
             return 0 if answer.get("status") not in {"missing_vcd", "missing_rtl", "error", "signal_not_found", "too_many_signals"} else 1
         if args.action == "_worker":
             return worker(args.state.resolve())
+        if args.action == "_ablation_repair":
+            from .ablation import repair
+            return repair(args.state.resolve())
         if args.action == "_verify":
             output, rtl, descriptor = args.output.resolve(), args.rtl.resolve(), args.descriptor.resolve()
             output.mkdir(parents=True, exist_ok=True)
@@ -286,8 +350,20 @@ def main(argv=None) -> int:
             print("Agents: " + ", ".join(agents))
             return 0
         if args.action == "run":
+            if args.ablation:
+                from .ablation import configure
+                configure(args)
+            elif not args.tasks:
+                cli.error("run requires --tasks unless --ablation repo is selected")
+            args.agents = args.agents or ["zerorepo"]
+            if args.round_robin and args.benchmark != "realbench":
+                raise ValueError("--round-robin requires --benchmark realbench")
+            if args.repeats is None:
+                args.repeats = MAX_ATTEMPTS if args.benchmark == 'realbench' else 1
             if args.repeats < 1:
                 raise ValueError("--repeats must be >= 1")
+            if args.benchmark == 'realbench' and args.repeats > MAX_ATTEMPTS:
+                raise ValueError(f'--repeats must be <= {MAX_ATTEMPTS} for module experiments')
             if args.max_active_runs is not None and args.max_active_runs < 1:
                 raise ValueError("--max-active-runs must be >= 1")
             for value, name in ((args.poll_interval, "--poll-interval"), (args.stall_seconds, "--stall-seconds"),
@@ -299,6 +375,8 @@ def main(argv=None) -> int:
             if args.benchmark == "realbench":
                 from .realbench import select_tasks
                 tasks, args.task_order = select_tasks(available, args.tasks)
+                if args.round_robin and args.task_order is None:
+                    args.task_order = list(tasks)
             else:
                 if "all" in args.tasks and args.tasks != ["all"]:
                     raise ValueError("Use --tasks all by itself")
@@ -313,30 +391,62 @@ def main(argv=None) -> int:
             config = load_config(args.config.resolve())
             _, credentials = protect_config(config)
             secrets = list(credentials.values())
-            report = preflight(config, tasks, args.agents)
+            if args.ablation:
+                from .ablation import preflight as ablation_preflight, preview
+                report = ablation_preflight(config, tasks)
+                if args.dry_run:
+                    return preview(args, config, tasks, report)
+            else:
+                report = preflight(config, tasks, args.agents)
             if args.dry_run:
                 return dry_run(args, config, tasks, report)
             batch, credentials = create_batch(args.config.resolve(), config, tasks, args.agents, args.repeats,
                 args.concurrency_per_task, args.output_root.resolve(), report, args.poll_interval, args.stall_seconds, args.timeout_seconds,
-                max_active_runs=args.max_active_runs, task_order=args.task_order, rtl_flow=args.rtl_flow)
+                max_active_runs=args.max_active_runs, task_order=args.task_order, rtl_flow=args.rtl_flow,
+                round_robin=args.round_robin, ablation=args.ablation)
             print(f"Batch: {batch.name}\nMonitor: {shlex.join([sys.executable, str(ROOT / 'scripts/run_rtl_experiments.py'), 'watch', '--batch', str(batch)])}", flush=True)
             return schedule(batch, credentials)
         if args.action in {"retry", "resume"}:
+            batch = batch_path(args.batch, args.output_root)
+            if read_json(batch / "manifest.json", {}).get("ablation") == "repo":
+                from .ablation import continue_ablation
+                return continue_ablation(args, batch)
+            if getattr(args, "parallel_ablation", False):
+                raise ValueError("--parallel-ablation requires a repository ablation batch")
+            if getattr(args, "no_ours_timeout", False):
+                raise ValueError("--no-ours-timeout requires a repository ablation batch")
+            if args.action == "resume" and args.replay_debug:
+                if args.checkpoint or args.upgrade_planner:
+                    raise ValueError("--replay-debug cannot be combined with another resume mode")
+                from .debug_replay import replay
+                return replay(args, batch_path(args.batch, args.output_root))
+            if args.action == "resume" and args.checkpoint and args.upgrade_planner:
+                raise ValueError("--checkpoint and --upgrade-planner are mutually exclusive")
             if args.action == "resume" and not args.checkpoint:
                 from .continuation import continue_batch
                 return continue_batch(args, batch_path(args.batch, args.output_root))
             return retry(args)
         batch = batch_path(args.batch, args.output_root)
         if args.action == "status":
-            _, states = show_status(batch, args.json)
+            manifest, states = show_status(batch, args.json)
+            if manifest.get("ablation"):
+                from .ablation import results
+                return int(any(row["status"] in {"fail", "blocked", "tool_error", "interrupted"} for row in results(states)))
+            if limit := manifest.get('module_attempt_limit'):
+                return int(any(row['status'] in {'fail', 'incomplete'} for row in module_results(states, limit)))
             return 1 if any(s["execution_status"] in {"interrupted", "error", "timed_out", "blocked"} for s in states) else 0
         positive(args.interval, "--interval")
         while True:
-            _, states = show_status(batch, args.json)
+            manifest, states = show_status(batch, args.json)
             active = any(s["execution_status"] in ACTIVE for s in states)
             controller = read_json(batch / "controller.json", {})
             queued = any(s["execution_status"] == "queued" for s in states)
             if not active and (not queued or not is_alive(controller.get("identity"))):
+                if manifest.get("ablation"):
+                    from .ablation import results
+                    return int(any(row["status"] != "pass" for row in results(states)))
+                if limit := manifest.get('module_attempt_limit'):
+                    return int(any(row['status'] != 'pass' for row in module_results(states, limit)))
                 return 1 if any(s["execution_status"] != "completed" or s["evaluation_status"] != "pass" for s in states) else 0
             time.sleep(args.interval)
     except KeyboardInterrupt:

@@ -1,4 +1,4 @@
-"""Framework-owned module submission budgets, independent of agent reports."""
+"""Framework-owned RTL submission budgets, independent of agent reports."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -12,6 +12,7 @@ import time
 from .common import atomic_json, is_alive, process_identity, read_json, tree_fingerprint
 
 MODULE_REPAIR_LIMIT = 15
+REPO_CODEX_REPAIR_LIMIT = 30
 RTL_SUFFIXES = {".v", ".sv", ".vh", ".svh"}
 ARTIFACTS = ("wave.vcd", "trace_report.json", "result.json", "evaluation.json", "source_manifest.json",
              "rtl.sv", "tb.sv", "compile.log", "sim.log", "compile_output.json", "sim_output.json")
@@ -58,6 +59,57 @@ def summary(directory: Path) -> dict:
             "repair_rounds_used": max(0, count - 1), "repair_budget_exhausted": count >= data["max_repairs"] + 1}
 
 
+def native_history(history: Path) -> dict[str, dict]:
+    """Use the first occurrence of each previously verified RTL version."""
+    calls = history / "calls.jsonl"
+    if not calls.is_file():
+        return {}
+    seen = {}
+    for line in calls.read_text().splitlines():
+        row = json.loads(line)
+        if row["status"] == "repair_budget_exhausted":
+            continue
+        fingerprint = row.get("source_fingerprint")
+        if not fingerprint:
+            raise ValueError("Verification history has no candidate fingerprint; cannot recover the repair budget")
+        seen.setdefault(fingerprint, row)
+    return seen
+
+
+def initialize_repo_codex(directory: Path, history: Path, *, initial: tuple[Path, Path] | None = None):
+    """Adopt legacy native submissions before permitting a continuation."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".budget-", dir=directory.parent) as temporary:
+        staging = Path(temporary) / "ledger"
+        initialize(staging, limit=REPO_CODEX_REPAIR_LIMIT, history=history)
+        data = read_json(staging / "budget.json")
+        data["deduplicate_candidates"] = True
+        if initial:
+            rtl, evidence = initial
+            snapshot = "candidates/000/rtl"
+            data["entries"].append({"index": 0, "fingerprint": capture(rtl, staging / snapshot),
+                                    "snapshot": snapshot, "created_at": time.time(), "checking": False,
+                                    "evidence_dir": str(evidence), "status": read_json(evidence / "evaluation.json")["status"]})
+        for fingerprint, row in native_history(history).items():
+            if any(entry["fingerprint"] == fingerprint for entry in data["entries"]):
+                continue
+            index = len(data["entries"])
+            if index > REPO_CODEX_REPAIR_LIMIT:
+                break
+            evidence = Path(row["output"]).resolve()
+            if evidence.parent != history.resolve() or not evidence.name.startswith("check-"):
+                raise ValueError("Candidate evidence is outside this attempt's verification history")
+            source = evidence / "rtl"
+            relative = f"candidates/{index:03d}/rtl"
+            if not source.is_dir() or capture(source, staging / relative) != fingerprint:
+                raise ValueError("Candidate RTL is missing or changed; cannot recover the repair budget")
+            data["entries"].append({"index": index, "fingerprint": fingerprint, "snapshot": relative,
+                                    "created_at": row["time"], "checking": False,
+                                    "evidence_dir": str(evidence), "status": row["status"]})
+        atomic_json(staging / "budget.json", data)
+        staging.rename(directory)
+
+
 def stop_required(directory: Path) -> bool:
     data = read_json(directory / "budget.json")
     if len(data["entries"]) < data["max_repairs"] + 1:
@@ -68,6 +120,8 @@ def stop_required(directory: Path) -> bool:
 
 
 def capture(source: Path, destination: Path) -> str:
+    if source.is_symlink():
+        raise ValueError("Submitted RTL directory cannot be a symlink")
     tree_fingerprint(source)  # Reject aliases before copying submitted sources.
     destination.mkdir(parents=True)
     for path in sorted(source.rglob("*")):
@@ -82,6 +136,10 @@ def reserve(directory: Path, data: dict, staged: Path, fingerprint: str) -> dict
     entries = data["entries"]
     if entries and entries[-1]["fingerprint"] == fingerprint:
         return entries[-1]
+    if data.get("deduplicate_candidates"):
+        existing = next((entry for entry in entries if entry["fingerprint"] == fingerprint), None)
+        if existing is not None:
+            return existing
     if len(entries) >= data["max_repairs"] + 1:
         return None
     relative = f"candidates/{len(entries):03d}/rtl"
@@ -122,7 +180,7 @@ def verify_submission(directory: Path, source: Path, output: Path, verifier) -> 
             if entry is None:
                 result = {"status": "repair_budget_exhausted", "passed": False,
                           "failure_kind": "repair_budget_exhausted", "source_fingerprint": fingerprint,
-                          "message": "Module repair budget exhausted: initial submission plus "
+                          "message": "Repair budget exhausted: initial submission plus "
                                      f"{data['max_repairs']} revisions. No additional candidate was compiled."}
                 result.update(summary(directory))
                 result["budget_managed"] = True
@@ -146,7 +204,8 @@ def verify_submission(directory: Path, source: Path, output: Path, verifier) -> 
                               "message": f"{type(exc).__name__}: {exc}"}
                 entry.update(evidence_dir=str(output), status=result["status"])
                 result = {**result, "cached": False}
-            result.update(candidate_index=entry["index"], budget_managed=True, **summary(directory))
+            result.update(candidate_index=entry["index"], source_fingerprint=entry["fingerprint"],
+                          budget_managed=True, **summary(directory))
             save_result(output, result)
             publish(data, output, result)
             entry["checking"] = False
@@ -155,15 +214,17 @@ def verify_submission(directory: Path, source: Path, output: Path, verifier) -> 
 
 
 def freeze_final(directory: Path, source: Path) -> Path:
-    """The independent final check cannot admit a seventeenth candidate."""
+    """The independent final check uses a candidate within the repair budget."""
     with locked(directory):
         data = read_json(directory / "budget.json")
         if len(data["entries"]) >= data["max_repairs"] + 1:
-            return directory / data["entries"][-1]["snapshot"]
-        with tempfile.TemporaryDirectory(prefix=".staging-", dir=directory) as temporary:
-            staged = Path(temporary) / "rtl"
-            fingerprint = capture(source, staged)
-            entry = reserve(directory, data, staged, fingerprint)
+            entry = data["entries"][-1]
+        else:
+            with tempfile.TemporaryDirectory(prefix=".staging-", dir=directory) as temporary:
+                staged = Path(temporary) / "rtl"
+                fingerprint = capture(source, staged)
+                entry = reserve(directory, data, staged, fingerprint)
+        data["final_candidate_index"] = entry["index"]
         atomic_json(directory / "budget.json", data)
         return directory / entry["snapshot"]
 
@@ -171,7 +232,7 @@ def freeze_final(directory: Path, source: Path) -> Path:
 def record_final(directory: Path, output: Path):
     with locked(directory):
         data = read_json(directory / "budget.json")
-        entry = data["entries"][-1]
+        entry = data["entries"][data.get("final_candidate_index", -1)]
         result = read_json(output / "evaluation.json", {})
         data["final_evaluation"] = {"output": str(output), "status": result.get("status")}
         if not entry.get("evidence_dir") and result:

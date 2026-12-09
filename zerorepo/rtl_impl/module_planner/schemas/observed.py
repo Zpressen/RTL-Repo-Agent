@@ -24,6 +24,7 @@ class ObservedFragmentContract(ContractModel):
     complete: bool = False
     declarations: dict[str, str] = Field(default_factory=dict)
     declaration_sites: dict[str, list[int]] = Field(default_factory=dict)
+    context_declaration_sites: dict[str, list[int]] = Field(default_factory=dict)
     functions: dict[str, list[int]] = Field(default_factory=dict)
     local_symbols: list[str] = Field(default_factory=list)
     ports: list[dict[str, str]] = Field(default_factory=list)

@@ -12,6 +12,8 @@ WITH parent, inst, child, sim, collect(DISTINCT {
 }) AS ports
 RETURN parent.name AS parent_module,
        inst.name AS instance_name,
+       inst.path AS instance_path,
+       inst.sl AS instance_start_line,
        inst.attrs AS instance_attrs,
        child.name AS child_module,
        child.path AS child_path,
@@ -28,7 +30,13 @@ ORDER BY instance_name, child_module
 GET_MODULE_INTERFACE = """
 MATCH (m:Module {repo_uid: $repo_uid, name: $module_name})
 OPTIONAL MATCH (m)-[:HAS]->(p:Port)
+WITH m, collect(DISTINCT {
+  name: p.name, attrs: p.attrs, path: p.path, sl: p.sl, el: p.el
+}) AS ports
 OPTIONAL MATCH (m)-[:HAS]->(param:Param)
+WITH m, ports, collect(DISTINCT {
+  name: param.name, attrs: param.attrs, path: param.path, sl: param.sl, el: param.el
+}) AS parameters
 OPTIONAL MATCH (m)-[:HAS_SIM_RESULT]->(sim:SimulationResult)
 RETURN m.name AS module,
        m.path AS module_path,
@@ -37,29 +45,18 @@ RETURN m.name AS module,
        sim.status AS simulation_status,
        sim.passed AS simulation_passed,
        sim.final_rtl_path AS final_rtl_path,
-       collect(DISTINCT {
-         name: p.name,
-         attrs: p.attrs,
-         path: p.path,
-         sl: p.sl,
-         el: p.el
-       }) AS ports,
-       collect(DISTINCT {
-         name: param.name,
-         attrs: param.attrs,
-         path: param.path,
-         sl: param.sl,
-         el: param.el
-       }) AS parameters
+       ports,
+       parameters
 """
 
 
 GET_INSTANCE_CONTEXT = """
 MATCH (parent:Module {repo_uid: $repo_uid, name: $parent_module})-[:INSTANTIATES]->(inst:Instance)
+WHERE $instance_name = "" OR inst.name = $instance_name
 OPTIONAL MATCH (inst)-[:OF_MODULE]->(child:Module)
+WITH parent, inst, child
+WHERE $child_module = "" OR child.name = $child_module OR inst.attrs CONTAINS $child_module
 OPTIONAL MATCH (inst)-[conn:CONNECTS]->(target)
-WHERE ($child_module = "" OR child.name = $child_module OR inst.attrs CONTAINS $child_module)
-  AND ($instance_name = "" OR inst.name = $instance_name)
 RETURN parent.name AS parent_module,
        inst.name AS instance_name,
        inst.path AS instance_path,
@@ -83,8 +80,7 @@ ORDER BY instance_name
 
 
 GET_SIGNAL_DEBUG_CONTEXT = """
-MATCH (m:Module {repo_uid: $repo_uid, name: $module_name})
-OPTIONAL MATCH (m)-[:HAS]->(sym)
+MATCH (m:Module {repo_uid: $repo_uid, name: $module_name})-[:HAS]->(sym)
 WHERE sym.kind IN ["Port", "Signal"] AND sym.name = $signal_name
 OPTIONAL MATCH (driver)-[:DRIVES]->(sym)
 RETURN m.name AS module,

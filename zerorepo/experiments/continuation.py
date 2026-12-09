@@ -15,8 +15,10 @@ from .config import agent_options, load_config
 def codex_session(state: dict) -> str:
     """Resolve only this attempt's persisted thread, never the global --last."""
     root = Path(state["directory"])
+    repair = state.get("ablation_phase") == "codex_repair"
+    home = root / "runtime" / ("codex_native_repair_home" if repair else "codex_home")
     found = set()
-    for path in (root / "runtime/codex_home/sessions").rglob("*.jsonl"):
+    for path in (home / "sessions").rglob("*.jsonl"):
         if path.is_symlink():
             raise ValueError(f"Session file is a symlink: {path}")
         with path.open() as stream:
@@ -30,7 +32,7 @@ def codex_session(state: dict) -> str:
                     if Path(payload["cwd"]).resolve() == (root / "workspace").resolve():
                         found.add(payload["id"])
                     break
-    expected = state.get("session_id")
+    expected = None if repair else state.get("session_id")
     if expected and expected in found:
         return expected
     if len(found) == 1 and not expected:
@@ -73,20 +75,28 @@ def codex_bootstrap_only(state: dict) -> bool:
     Read copies so even dry-run cannot create/change the original SHM files.
     """
     root = Path(state["directory"])
-    home = root / "runtime/codex_home"
-    if (state.get("session_id") or state.get("native_usage") or state.get("verification_calls")
-            or state.get("candidate_submissions") or any(home.rglob("*.jsonl"))):
+    repair = state.get("ablation_phase") == "codex_repair"
+    home = root / "runtime" / ("codex_native_repair_home" if repair else "codex_home")
+    if any(home.rglob("*.jsonl")) or (not repair and (
+            state.get("session_id") or state.get("native_usage") or state.get("verification_calls")
+            or state.get("candidate_submissions"))):
         return False
+    prefix = "repair_" if repair else ""
     for name in ("stdout.log", "stderr.log", "final_message.txt"):
-        path = root / "logs" / name
+        path = root / "logs" / (prefix + name)
         if path.exists() and path.stat().st_size:
             return False
-    for directory in (root / "workspace", root / "verification/history"):
+    if repair and tree_fingerprint(root / "workspace/rtl") != state.get("initial_rtl_fingerprint"):
+        return False
+    directories = [root / "verification/history"]
+    if not repair:
+        directories.append(root / "workspace")
+    for directory in directories:
         if any(path.is_file() or path.is_symlink() for path in directory.rglob("*")):
             return False
     if state.get("repair_budget_dir"):
         ledger = read_json(Path(state["repair_budget_dir"]) / "budget.json")
-        if not ledger or ledger.get("entries"):
+        if not ledger or len(ledger["entries"]) > int(repair):
             return False
     try:
         for path in home.glob("state_*.sqlite"):
@@ -113,7 +123,13 @@ def codex_bootstrap_only(state: dict) -> bool:
 
 
 def continuation_plan(batch: Path, manifest: dict, states: list[dict], config: dict, selected=None) -> list[dict]:
-    eligible = {s["run_id"]: s for s in states if s["execution_status"] in ACTIVE | {"interrupted", "cancelled", "queued", "blocked"}}
+    from .module_attempts import module_key, passed_modules
+
+    passed = passed_modules(states) if manifest.get('module_attempt_limit') else {}
+    eligible = {s["run_id"]: s for s in states
+                if s["execution_status"] in ACTIVE | {"interrupted", "cancelled", "queued", "blocked"}
+                and (s['execution_status'] != 'blocked' or s['evaluation_status'] == 'not_run')
+                and module_key(s) not in passed}
     if selected and set(selected) - eligible.keys():
         raise ValueError("Resume cannot select finished experiments; use retry explicitly to create new samples")
     plan = []
@@ -172,9 +188,13 @@ def continuation_plan(batch: Path, manifest: dict, states: list[dict], config: d
 
 
 def continue_batch(args, batch: Path) -> int:
-    from .runner import batch_states, controller_lock, event, schedule
-    from zerorepo.rtl_impl.planning_version import require_batch_version
-    require_batch_version(read_json(batch / "manifest.json"))
+    from .runner import batch_states, controller_lock, event, schedule, skip_passed_module_attempts, write_summary
+    from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, require_batch_version
+    upgrade_requested = getattr(args, "upgrade_planner", False)
+    saved_manifest = read_json(batch / "manifest.json")
+    if not upgrade_requested or (saved_manifest.get("rtl_flow") == "module"
+                                 and saved_manifest.get("rtl_flow_version") != MODULE_FLOW_VERSION):
+        require_batch_version(saved_manifest)
     with controller_lock(batch):
         manifest, states = batch_states(batch)
         for state in states:
@@ -188,9 +208,26 @@ def continue_batch(args, batch: Path) -> int:
             if any(is_alive(identity) for identity in (state.get("worker_identity"), state.get("agent_identity"),
                                                        *state.get("descendants", []))):
                 raise ValueError("Batch still has live experiment processes; wait for shutdown before resume")
-        config = load_config((args.config or Path(manifest["config_source"])).resolve())
-        if config_fingerprint(config) != manifest["config_fingerprint"]:
-            raise ValueError("Batch resume requires the same model and experiment configuration; only credentials may change")
+        if upgrade_requested or manifest.get("planner_upgrade"):
+            from .planner_upgrade import activate_upgrade, frozen_configuration, upgrade_plan
+            config, credentials = frozen_configuration(args, manifest)
+            if upgrade_requested and not manifest.get("planner_upgrade"):
+                policy = config.get("rtl_module_planner", {}).get("execution_policy")
+                plan = upgrade_plan(manifest, states, args.run_ids, execution_policy=policy)
+                if args.dry_run:
+                    print(json.dumps({"batch": manifest["batch_id"], "max_active_runs": manifest["max_active_runs"],
+                                      "runs": [{k: v for k, v in item.items() if k != "checkpoint"}
+                                               for item in plan]}, ensure_ascii=False, indent=2))
+                    return 0
+                if not plan:
+                    return 0
+                activate_upgrade(batch, manifest, states, plan)
+                return schedule(batch, credentials, lock_held=True, run_ids={item['run_id'] for item in plan})
+        else:
+            config = load_config((args.config or Path(manifest["config_source"])).resolve())
+            if config_fingerprint(config) != manifest["config_fingerprint"]:
+                raise ValueError("Batch resume requires the same model and experiment configuration; only credentials may change")
+            _, credentials = protect_config(config)
         plan = continuation_plan(batch, manifest, states, config, args.run_ids)
         if args.dry_run:
             print(json.dumps({"batch": manifest["batch_id"], "mode": "continue_batch", "runs": plan,
@@ -198,12 +235,15 @@ def continue_batch(args, batch: Path) -> int:
                               "task_order": manifest.get("task_order"), "max_active_runs": manifest.get("max_active_runs"),
                               "preserve_finished_results": True, "preserve_attempts_and_budgets": True}, ensure_ascii=False, indent=2))
             return 0
+        if manifest.get('module_attempt_limit'):
+            skip_passed_module_attempts(batch, states)
+            if not plan:
+                write_summary(batch)
         if not plan:
             print("No unfinished experiments to resume. Finished results, including failures, are unchanged.")
             return 0
         # Validate the entire plan before changing any record. No new attempts,
         # descriptor rewrites, baseline recompilation or automatic retries.
-        _, credentials = protect_config(config)
         by_id = {s["run_id"]: s for s in states}
         for item in plan:
             state = read_json(Path(item["directory"]) / "experiment.json")
@@ -219,6 +259,9 @@ def continue_batch(args, batch: Path) -> int:
                          in_place_resume=item["started"], continuation_session_id=item["session_id"],
                          continued_at=time.time())
             state.pop("verification_environment_error", None)
+            if state.pop("model_connection_failure", None):
+                for key in ("stop_reason", "failure_phase"):
+                    state.pop(key, None)
             for key in ("ended_at", "worker_identity", "agent_identity", "descendants"):
                 state.pop(key, None)
             atomic_json(Path(item["directory"]) / "experiment.json", state)

@@ -316,6 +316,7 @@ class SystemDebugRunner:
         self.kg_service = kg_service
         self._last_backend_reason = ""
         self._last_backend_mismatch_count: int | None = None
+        self.codex_validation_trials = 0
 
     def run_system(
         self,
@@ -325,6 +326,9 @@ class SystemDebugRunner:
         spec_text: str,
         contract_json: str,
         merged_records: list[Any],
+        candidate_root: Path | None = None,
+        initial_evidence: Path | None = None,
+        require_codex_resume: bool = False,
     ) -> SystemDebugResult:
         planner_top_module = str(top_module or "").strip()
         runtime_top_module = planner_top_module
@@ -420,10 +424,20 @@ class SystemDebugRunner:
                 merged_records=merged_records,
                 contract_json=contract_json,
                 extra_top_rtl=extra_top_rtl,
+                **({"candidate_root": candidate_root} if candidate_root is not None else {}),
             )
             reviewer = SystemSimReviewer(generated_dir=generated_dir, verify_script=verify_script, output_dir=workdir,
                                          timeout=None if getattr(task, 'module_task_context', None) else 300)
-            is_pass, mismatch_count, sim_output = reviewer.review()
+            if initial_evidence is None:
+                is_pass, mismatch_count, sim_output = reviewer.review()
+            else:
+                for name in ("evaluation.json", "wave.vcd", "trace_report.json"):
+                    if (initial_evidence / name).is_file():
+                        shutil.copyfile(initial_evidence / name, workdir / name)
+                evidence = json.loads((workdir / "evaluation.json").read_text())
+                is_pass = evidence["status"] == "pass"
+                mismatch_count = int(evidence.get("mismatches", 0))
+                sim_output = CommandResult(stdout=evidence.get("message", ""), stderr="").model_dump_json()
             initial_sim_path = workdir / "initial_system_sim_output.json"
             initial_sim_path.write_text(sim_output, encoding="utf-8")
             if getattr(task, "module_task_context", None) and (workdir / "evaluation.json").is_file():
@@ -469,6 +483,7 @@ class SystemDebugRunner:
                 sim_output=sim_output,
                 mismatch_count=mismatch_count,
                 sim_reviewer=reviewer,
+                **({"require_codex_resume": True} if require_codex_resume else {}),
             )
             debug_sim_path = workdir / "debug_sim_output.json"
             if final_pass:
@@ -628,6 +643,7 @@ class SystemDebugRunner:
         merged_records: list[Any],
         contract_json: str,
         extra_top_rtl: Path | None = None,
+        candidate_root: Path | None = None,
     ) -> tuple[str, Path]:
         # Verification scratch files may be recreated, but Codex state and
         # archived runs belong to the persistent debug session, not scratch.
@@ -645,6 +661,9 @@ class SystemDebugRunner:
             shutil.rmtree(generated_dir)
         generated_dir.mkdir(parents=True, exist_ok=True)
         copied: list[str] = []
+        if candidate_root is not None:
+            self._copy_rtl_tree(candidate_root, generated_dir)
+            copied.extend(str(path) for path in generated_dir.rglob("*") if path.is_file())
         for record in merged_records:
             merged_file = Path(str(getattr(record, "merged_file", "") or ""))
             if not merged_file.is_file() or merged_file.suffix.lower() not in {".v", ".sv"}:
@@ -656,7 +675,8 @@ class SystemDebugRunner:
         # generation tasks. Headers must follow the RTL into verifier candidates.
         from zerorepo.rtl_impl.module_planner.agents.global_defines import read_global_defines_manifest
         support = []
-        for entry in read_global_defines_manifest(self.workspace_root).get("global_define_files", []):
+        manifest = read_global_defines_manifest(self.workspace_root) if candidate_root is None else {}
+        for entry in manifest.get("global_define_files", []):
             source = Path(entry.get("workspace_path", ""))
             if source.is_file():
                 support.append((source, source.name))
@@ -688,6 +708,8 @@ class SystemDebugRunner:
             ),
             None,
         )
+        if runtime_rtl_path is None and candidate_root is not None:
+            runtime_rtl_path = self._select_top_rtl(generated_dir, runtime_top_module)
         if runtime_rtl_path is None:
             raise FileNotFoundError(
                 f"Runtime top RTL for {runtime_top_module} was not copied into {generated_dir}."
@@ -759,6 +781,7 @@ class SystemDebugRunner:
         sim_output: str,
         mismatch_count: int,
         sim_reviewer: SystemSimReviewer,
+        require_codex_resume: bool = False,
     ) -> tuple[bool, int]:
         if self.config.backend == "codex":
             return self._run_codex_debug(
@@ -772,6 +795,7 @@ class SystemDebugRunner:
                 verify_script=verify_script,
                 sim_output=sim_output,
                 mismatch_count=mismatch_count,
+                **({"require_resume": True} if require_codex_resume else {}),
             )
         from zerorepo.rtl_impl.repo_react import RepoReActInput, RepoReActRunner
 
@@ -855,6 +879,7 @@ class SystemDebugRunner:
         verify_script: Path,
         sim_output: str,
         mismatch_count: int,
+        require_resume: bool = False,
     ) -> tuple[bool, int]:
         from zerorepo.rtl_impl.codex_debug.runner import CodexDebugRunner
         from zerorepo.rtl_impl.codex_debug.schemas import CodexDebugRunDescriptor, KgRunConfig
@@ -870,6 +895,9 @@ class SystemDebugRunner:
                                 contract_json=contract_json, verify_script=verify_script,
                                 memory_snapshot_sha256=self.config.memory_snapshot_sha256,
                                 memory_profile_sha256=self.config.memory_profile_sha256)
+        from zerorepo.rtl_impl.reference_isolation import POLICY, enabled
+        if enabled():
+            binding["reference_isolation"] = POLICY
         runner = CodexDebugRunner(
             codex_bin=self.config.codex_bin,
             profile=self.config.codex_profile,
@@ -890,7 +918,8 @@ class SystemDebugRunner:
                                  effective["model"], provider["base_url"], provider["wire_api"])
         history = DebugHistory(workdir, self.logger, private_root=private_root, task_root=task_root,
                                archive_root=workdir.parent / "state" / "history")
-        restored = history.select(binding, generated_dir, provider_binding=provider_binding)
+        restored = history.select(binding, generated_dir, provider_binding=provider_binding,
+                                  **({"require_resume": True} if require_resume else {}))
         spec_root.mkdir(parents=True, exist_ok=True)
         merged_root.mkdir(parents=True, exist_ok=True)
         private_root.mkdir(parents=True, exist_ok=True)
@@ -937,6 +966,7 @@ class SystemDebugRunner:
             checkpoint_dir=private_root / "kg_checkpoint",
             planning_projection_path=planning_projection,
         )
+        validation_limit_override = getattr(task, "codex_validation_limit_override", None)
         descriptor = CodexDebugRunDescriptor(
             diagnosis_policy=self.config.diagnosis_policy,
             run_id=f"{runtime_top_module}-{uuid.uuid4().hex[:12]}",
@@ -961,11 +991,16 @@ class SystemDebugRunner:
             initial_wave_path=(workdir / "wave.vcd") if (workdir / "wave.vcd").is_file() else None,
             initial_mismatch_count=int(mismatch_count),
             verifier_timeout=max(660, int(self.config.codex_timeout or 10800)) if getattr(task, 'module_task_context', None) else 300,
-            max_validation_trials=min(30, int(self.config.max_trials)),
+            max_validation_trials=validation_limit_override or min(30, int(self.config.max_trials)),
+            validation_limit_override=validation_limit_override,
             kg=kg_config,
         )
         if restored:
-            previous = CodexDebugRunDescriptor.model_validate(restored["descriptor"])
+            previous_settings = restored["descriptor"]
+            if validation_limit_override is not None:
+                previous_settings = {**previous_settings, "validation_limit_override": validation_limit_override,
+                                     "max_validation_trials": validation_limit_override}
+            previous = CodexDebugRunDescriptor.model_validate(previous_settings)
             state = json.loads((private_root / "session_state.json").read_text())
             used = int(state["counters"]["validation_trials"])
             from zerorepo.rtl_impl.codex_debug.policy import run_budget
@@ -984,9 +1019,10 @@ class SystemDebugRunner:
         atomic_write_json(private_root / "launches" / f"{launch_id}.json", launch)
         atomic_write_json(private_root / "run_record.json", {"run_id": descriptor.run_id, "binding": binding, **launch})
         if self.logger:
-            self.logger.info("[codex_debug] Cumulative patch candidate validations %s/%s; remaining %s (resume does not add budget)",
-                descriptor.validation_trial_offset, descriptor.max_validation_trials, launch['validation_allowance'])
+            self.logger.info("[codex_debug] Cumulative patch candidate validations %s/%s; remaining %s",
+                             descriptor.validation_trial_offset, descriptor.max_validation_trials, launch['validation_allowance'])
         result = runner.run(descriptor)
+        self.codex_validation_trials = int(result.patch_attempts)
         atomic_write_json(private_root / "run_result.json", result.model_dump(mode="json"))
         atomic_write_json(workdir.parent / "reports" / "latest_debug_result.json", {
             "run_id": descriptor.run_id, "result": result.model_dump(mode="json"), "binding": binding,
@@ -1038,7 +1074,9 @@ class SystemDebugRunner:
         candidates = sorted([*generated_dir.glob("*.v"), *generated_dir.glob("*.sv")])
         if not candidates:
             raise FileNotFoundError(f"No generated RTL found in {generated_dir}")
-        return candidates[0]
+        declaration = re.compile(rf"\bmodule\s+{re.escape(top_module)}\b")
+        return next((path for path in candidates if declaration.search(path.read_text(encoding="utf-8", errors="replace"))),
+                    candidates[0])
 
     def _sync_generated_to_merged(self, generated_dir: Path) -> None:
         merged_dir = artifact_dir(self.workspace_root, "merged")

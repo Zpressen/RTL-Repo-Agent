@@ -1,11 +1,13 @@
-"""The shared repository/module pipeline, using planning_compact_v1 exclusively."""
+"""The shared repository and module planning pipeline."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 import json
 import logging
+import os
 from pathlib import Path
+import shutil
 
 from .schemas.common import PlannerTaskInput
 from .schemas.compact import PLANNING_VERSION, ModuleResult, PipelineResult
@@ -24,6 +26,7 @@ from zerorepo.rtl_impl.artifact_layout import ArtifactLayout
 from zerorepo.rtl_impl.debug_agent.debug_runner import RtlDebugConfig
 from zerorepo.rtl_impl.debug_agent.system_debug_runner import SystemDebugRunner
 from zerorepo.rtl_impl.kg_agent.planning_graph import PlanningGraphWriter, PlanningContextRetriever
+from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION
 
 PIPELINE_POLICY_VERSION = PLANNING_VERSION
 
@@ -34,7 +37,7 @@ class PlannerRunner:
                  kg_service=None, checkpoint_dir=None, request_policy=None, retrieval_limits=None,
                  artifacts=None, execution_policy=None, generation_contracts=None):
         if generation_contracts:
-            raise ValueError('generation_contracts is retired in planning_compact_v1; use the frozen runtime for legacy contracts')
+            raise ValueError('generation_contracts is retired; use the frozen runtime for legacy contracts')
         self.output_root = Path(output_root).resolve()
         self.layout = ArtifactLayout(self.output_root)
         self.logger = logger or logging.getLogger('rtl_module_planner.runner')
@@ -82,12 +85,25 @@ class PlannerRunner:
 
     def _version_guard(self, task, sources, resume, force_rebuild):
         marker = self.output_root / 'plan/state/planning_version.json'
+        upgrade = self.llm_client.executor.upgrade
+        if upgrade and upgrade.get('fragment_recovery') and (
+                upgrade.get('target_template_fingerprint') != self.llm_client.executor.templates):
+            raise ValueError('Fragment recovery checkpoint upgrade targets a different planner runtime')
         identity = {'version': PLANNING_VERSION, 'rtl_flow': task.rtl_flow,
                     'input_fingerprint': fingerprint({'task': dump(task), 'sources': sources.manifest,
                                                       'model': self.llm_client.executor.model,
                                                       'templates': self.llm_client.executor.templates})}
+        if task.rtl_flow == 'module':
+            identity['rtl_flow_version'] = MODULE_FLOW_VERSION
         if marker.exists():
-            if json.loads(marker.read_text()) != identity:
+            saved = json.loads(marker.read_text())
+            legacy_identity = None
+            if upgrade:
+                legacy_identity = {**identity, 'version': upgrade['from_version'],
+                    'input_fingerprint': fingerprint({'task': dump(task),
+                        'sources': {**sources.manifest, 'version': upgrade['from_version']},
+                        'model': self.llm_client.executor.model, 'templates': upgrade['template_fingerprint']})}
+            if saved != identity and saved != legacy_identity:
                 raise ValueError('Planning version/input/model changed; start a new output directory. No checkpoint conversion is allowed.')
             if force_rebuild:
                 raise ValueError('force_rebuild cannot reset an existing compact sample or consumed budget; use a new directory')
@@ -114,10 +130,14 @@ class PlannerRunner:
             if task.required_top_module and task.required_top_module != boundary_top:
                 raise ValueError('Required top differs from the frozen module boundary')
             task = task.model_copy(update={'required_top_module': boundary_top})
+        if replay := os.environ.get('ZEROREPO_DEBUG_REPLAY'):
+            return self._run_debug_replay(task, Path(replay), run_system_debug)
         if end_stage not in {f'stage{i}' for i in range(1, 7)}:raise ValueError('Unknown end_stage')
         sources = SourceIndex(self.output_root, task, chunk_chars=int(self.retrieval_limits.get('chunk_chars', 6000)))
+        upgrade_path = self.output_root / 'plan/state/planner_upgrade.json'
+        self.llm_client.executor.upgrade = json.loads(upgrade_path.read_text()) if upgrade_path.is_file() else None
         self._version_guard(task, sources, resume, force_rebuild)
-        sources.freeze(task)
+        sources.freeze(task, upgrade=self.llm_client.executor.upgrade)
         self.llm_client.executor.begin_run(task, resume=resume)
         for agent in (self.stage1, self.stage2, self.stage3, self.stage4_module_plans, self.stage5, self.stage6):
             agent.compact_task = task
@@ -129,7 +149,15 @@ class PlannerRunner:
             'top_module', 'target_interface', 'external_modules', 'dependency_interfaces', 'fixed_headers'}}
         self._partial = {'sources': sources, 'boundary': boundary, 'top': top,
                          'requirements': [], 'skeletons': {}, 'indices': {}, 'fragments': {},
-                         'interfaces_for': {}, 'child_port_interfaces': {}}
+                         'interfaces_for': {}, 'child_port_interfaces': {},
+                         'continue_partial': end_stage == 'stage6',
+                         'upgrade': self.llm_client.executor.upgrade}
+        if task.rtl_flow == 'module':
+            interfaces = boundary.get('dependency_interfaces', {})
+            self._partial['module_interfaces'] = {
+                name: interfaces[name] for name in task.module_task_context.get('direct_dependencies', ())
+                if name in interfaces
+            }
         error_path = self.output_root / 'plan/state/module_environment_error.json'
         error_path.unlink(missing_ok=True)
         with self._case_logging():
@@ -148,10 +176,62 @@ class PlannerRunner:
                 atomic_write_json(error_path, {'status': 'tool_error', 'message': str(exc), 'version': PLANNING_VERSION})
                 raise
 
+    def _run_debug_replay(self, task, replay_path, run_system_debug):
+        from zerorepo.experiments.common import tree_fingerprint
+        from zerorepo.experiments.repair_budget import MODULE_REPAIR_LIMIT
+        from zerorepo.rtl_impl.reference_isolation import enabled
+
+        if not (enabled() and run_system_debug and task.rtl_flow == 'module' and self.debug_config.enabled):
+            raise ValueError('Debug replay requires an isolated RealBench module run with debug enabled')
+        replay = json.loads(replay_path.read_text())
+        seed = Path(replay['frozen_seed'])
+        if seed != self.output_root.parent / 'input/replay_seed' or tree_fingerprint(seed) != replay['fingerprint']:
+            raise ValueError('Frozen initial RTL for debug replay changed')
+        marker = self.layout.case_root / 'plan/state/debug_replay_seed.json'
+        if not marker.is_file():
+            shutil.copytree(seed, self.layout.rtl, dirs_exist_ok=True)
+            if tree_fingerprint(self.layout.rtl) != replay['fingerprint']:
+                raise ValueError('Replay workspace differs from the first submitted RTL')
+            atomic_write_json(marker, replay)
+        elif json.loads(marker.read_text()) != replay:
+            raise ValueError('Replay checkpoint belongs to a different pre-debug submission')
+        atomic_write_json(marker.with_name('planning_version.json'), {'version': PLANNING_VERSION})
+        environment_error = marker.with_name('module_environment_error.json')
+        environment_error.unlink(missing_ok=True)
+        top = task.required_top_module
+        records = [ModuleResult(module=path.stem, fragment_file=str(path), merged_file=str(path))
+                   for path in sorted(self.layout.rtl.glob('*')) if path.suffix in {'.v', '.sv'}]
+        result = PipelineResult(task_id=task.task_id, module_order=[top], module_files=records)
+        self.system_debug_runner.config = replace(
+            self.debug_config, max_trials=min(MODULE_REPAIR_LIMIT, self.debug_config.max_trials))
+        try:
+            debug = self.system_debug_runner.run_system(
+                top_module=top, task=task,
+                spec_text='\n\n'.join(Path(path).read_text() for path in task.spec_md_files),
+                contract_json=json_text({'fixed_boundary': task.module_task_context}), merged_records=records,
+            )
+            if debug.status == 'error':
+                raise PlanningEnvironmentError(debug.reason)
+        except Exception as exc:
+            message = 'Isolated debug replay interrupted: ' + str(exc)
+            atomic_write_json(environment_error,
+                              {'status': 'tool_error', 'message': message, 'version': PLANNING_VERSION})
+            raise PlanningEnvironmentError(message) from exc
+        result.system_debug = result.latest_system_debug = asdict(debug)
+        result.rtl_fingerprints = {record.module: fingerprint(Path(record.merged_file).read_text())
+                                   for record in records if Path(record.merged_file).is_file()}
+        self._persist('generate/metadata/stage6_merge.json', result)
+        self._persist('debug/system_debug_latest.json', asdict(debug))
+        return result
+
     def _persist(self, relative, value):
         path = self.output_root / relative
         if relative.startswith('plan/stage') and path.exists():
-            if json.loads(path.read_text()) != dump(value):
+            saved = json.loads(path.read_text())
+            upgrade = self.llm_client.executor.upgrade
+            if upgrade and isinstance(saved, dict) and saved.get('version') == upgrade['from_version']:
+                saved['version'] = PLANNING_VERSION
+            if saved != dump(value):
                 raise ValueError(f'Planning artifact modified: {relative}; refusing to overwrite or regenerate')
             return
         atomic_write_json(path, dump(value))
@@ -193,10 +273,12 @@ class PlannerRunner:
         decision = self.stage2.run(task, p)
         p['architecture'] = decision['selected']
         p['responsibilities'] = decision.get('responsibilities', {})
-        self._persist('plan/stage2/architecture.json', {k: dump(v) for k, v in decision.items()})
+        module_flow = task.rtl_flow == 'module'
+        if not module_flow:
+            self._persist('plan/stage2/architecture.json', {k: dump(v) for k, v in decision.items()})
         order = order_graph({m.name: m.children for m in p['architecture'].modules})
         self._sync_kg(task)
-        if end_stage == 'stage2':return decision
+        if end_stage == 'stage2' and not module_flow:return decision
         registry = dict(p['boundary'].get('dependency_interfaces', {}))
         for name in order:
             module = next(m for m in p['architecture'].modules if m.name == name)
@@ -204,6 +286,11 @@ class PlannerRunner:
             p['interface'] = p['boundary'].get('target_interface', '') if name == p['top'] else ''
             p['skeletons'][name] = self.stage3.run_module(task, p, module)
             skeleton = p['skeletons'][name]
+            if module_flow:
+                p['responsibilities'] = {'responsibilities': [
+                    {'goal': block.goal, 'requirement_refs': block.requirement_refs} for block in skeleton.blocks]}
+                decision['responsibilities'] = p['responsibilities']
+                self._persist('plan/stage2/architecture.json', {k: dump(v) for k, v in decision.items()})
             registry[name] = skeleton.header + '\nendmodule\n'
             p['interfaces_for'][name] = {**p['child_interfaces'], **p['boundary'].get('dependency_interfaces', {})}
             self._persist(f'plan/stage3/modules/{name}/skeleton.json', skeleton)
@@ -213,6 +300,7 @@ class PlannerRunner:
                             for s in dict.fromkeys(s for b in skeleton.blocks for s in b.reads)}})
         self._persist('plan/stage3/interfaces.json', registry)
         self._sync_kg(task)
+        if end_stage == 'stage2':return decision
         if end_stage == 'stage3':return p['skeletons']
         for name in order:
             p['indices'][name] = self.stage4_module_plans.run_module(name, p['skeletons'][name])
@@ -254,6 +342,7 @@ class PlannerRunner:
                 code, issues, report = self.stage6.run_module(name, p['skeletons'][name], p['fragments'][name], p['indices'][name],
                     interfaces=p['interfaces_for'][name], child_interfaces=p['child_port_interfaces'],
                     include_dirs=p['compiler_include_dirs'], headers=p['compiler_headers'],
+                    continue_partial=p['continue_partial'],
                     evidence_dir=self.output_root / f'generate/metadata/compiler/{name}/assembly')
                 from .agents.global_defines import ensure_header_prefix
                 code = ensure_header_prefix(code, p['compiler_headers'])
@@ -262,7 +351,10 @@ class PlannerRunner:
                 self._persist(f'generate/state/assembled/{name}.json', {'version': PLANNING_VERSION,
                     'skeleton_fingerprint': fingerprint(dump(p['skeletons'][name])), 'first_candidate': fingerprint(code)})
             records.append(ModuleResult(module=name, fragment_file=str(rtl), merged_file=str(rtl)))
-            self._refresh_code_kg(rtl)
+            handoff_file = self.output_root / f'generate/metadata/handoff/{name}.json'
+            draft = json.loads(handoff_file.read_text()) if handoff_file.is_file() else {}
+            if not (draft.get('deferred') or draft.get('assembly_issues')) or draft.get('merge_accepted'):
+                self._refresh_code_kg(rtl)
         self._sync_kg(task)
         if end_stage == 'stage5':return p['fragments']
         result = PipelineResult(task_id=task.task_id, module_order=order, module_files=records)
@@ -280,11 +372,22 @@ class PlannerRunner:
             debug_config = self.system_debug_runner.config
             if task.module_task_context:
                 self.system_debug_runner.config = replace(debug_config, max_trials=min(15, debug_config.max_trials))
+            handoff = {path.stem: json.loads(path.read_text()) for path in
+                       (self.output_root / 'generate/metadata/handoff').glob('*.json')}
+            outstanding = {name: value for name, value in handoff.items()
+                           if (value['deferred'] or value['assembly_issues']) and not value['merge_accepted']}
+            specification = '\n\n'.join(p['sources'].documents.values())
+            if outstanding:
+                specification += ('\n\n## Incomplete RTL assembly\n'
+                                  'Complete the deferred blocks using the original requirements. '
+                                  'The following entries record partial candidates and diagnostics.\n\n'
+                                  + json_text(outstanding))
             try:
                 debug = self.system_debug_runner.run_system(top_module=p['top'], task=task,
-                    spec_text='\n\n'.join(p['sources'].documents.values()),
+                    spec_text=specification,
                     contract_json=json_text({'requirements': [dump(r) for r in p['requirements']],
-                                             'fixed_boundary': p['boundary']}), merged_records=records)
+                                             'fixed_boundary': p['boundary'],
+                                             **({'assembly_handoff': outstanding} if outstanding else {})}), merged_records=records)
             except Exception as exc:
                 raise PlanningEnvironmentError(f'Unified verification/debug interrupted: {exc}') from exc
             result.system_debug = asdict(debug)
@@ -294,10 +397,13 @@ class PlannerRunner:
             self._persist('debug/system_debug_latest.json', asdict(debug))
             if debug.status == 'error':
                 raise PlanningEnvironmentError('Unified verification/debug interrupted: ' + debug.reason)
-            for record in records:self._refresh_code_kg(Path(record.merged_file))
+            if debug.status in {'pass', 'fixed'} or not outstanding:
+                for record in records:self._refresh_code_kg(Path(record.merged_file))
         return result
 
     def _stage_headers(self, task):
+        if os.environ.get("ZEROREPO_RTL_ABLATION") == "repo":
+            return  # The experiment launcher already installed its frozen headers.
         from .agents.global_defines import copy_e203_canonical_define_files, copy_official_define_file
         if not task.module_task_context:
             copy_e203_canonical_define_files(top_module=self._partial['top'], oracle_root=self.debug_config.oracle_root,
@@ -335,8 +441,30 @@ class PlannerRunner:
             if name not in p['boundary'].get('fixed_headers', []) or Path(name).name != name:
                 return {'error': 'Not a frozen public header'}
             path = self.layout.rtl / name
-            return {'name': name, 'text': path.read_text()} if path.is_file() and not path.is_symlink() else {'error': 'Header unavailable'}
+            if not path.is_file() or path.is_symlink():
+                return {'error': 'Header unavailable'}
+            text = path.read_text()
+            if 'module_interfaces' in p and 'symbols' in call:
+                from .utils.module_evidence import macro_definitions
+                symbols = call['symbols']
+                if not isinstance(symbols, list) or not symbols or not all(isinstance(s, str) for s in symbols):
+                    return {'error': 'symbols must be a nonempty list of macro names'}
+                return {'name': name, 'definitions': macro_definitions(text, symbols)}
+            return {'name': name, 'text': text}
         name = call.get('module', '')
+        if call['tool'] == 'read_dependency_interface' and 'module_interfaces' in p:
+            declaration = p['boundary'].get('dependency_interfaces', {}).get(name)
+            if declaration is None:
+                return {'error': 'No frozen interface for this dependency'}
+            if 'start_line' not in call and 'line_count' not in call:
+                return {'module': name, 'declaration': declaration}
+            start = call.get('start_line', 1)
+            count = call.get('line_count', 40)
+            if type(start) is not int or type(count) is not int or min(start, count) < 1:
+                return {'error': 'Use positive integer start_line and line_count'}
+            lines = declaration.splitlines(keepends=True)
+            return {'module': name, 'start_line': start, 'total_lines': len(lines),
+                    'declaration': ''.join(lines[start - 1:start - 1 + count])}
         if call['tool'] == 'query_rtl_kg':
             if not self.planning_context_retriever:return {'status': 'disabled'}
             try:return self.planning_context_retriever.get_module_context(name)

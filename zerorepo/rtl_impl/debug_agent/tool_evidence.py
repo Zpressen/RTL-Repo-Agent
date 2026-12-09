@@ -12,7 +12,8 @@ def encode(value):
 
 def compact_result(root, result, *, kind, revision, journal=None):
     raw = encode(result)
-    if len(raw) <= 8000:
+    graph_query = kind == "query_rtl_kg" and result.get("status") == "ok"
+    if not graph_query and len(raw) <= 8000:
         return result
     envelope = {"kind": kind, "revision": revision, "result": result}
     text = encode(envelope)
@@ -26,6 +27,18 @@ def compact_result(root, result, *, kind, revision, journal=None):
         from zerorepo.rtl_impl.module_planner.utils.artifact_store import atomic_write_text
         atomic_write_text(path, text)
         path.chmod(0o600)
+    evidence = {
+        "evidence_id": identity, "evidence_revision": revision, "detail": "summary",
+        "raw_characters": len(raw),
+        "expand_hint": "read_debug_evidence(evidence_id, offset, max_chars) returns complete JSON pages.",
+    }
+    if graph_query:
+        from .kg_result_view import kg_result_view
+        projected = kg_result_view(result, evidence, encode)
+        if journal is not None:
+            journal.append_jsonl("tool_view_usage.jsonl", {"kind": kind, "evidence_id": identity,
+                "raw_characters": len(raw), "returned_characters": len(encode(projected))})
+        return projected
     omitted = {}
     def view(item, location=""):
         if isinstance(item, dict):
@@ -39,9 +52,7 @@ def compact_result(root, result, *, kind, revision, journal=None):
             return item[:600]
         return deepcopy(item)
     projected = view(result)
-    projected.update(evidence_id=identity, evidence_revision=revision, detail="summary",
-                     omitted=omitted, raw_characters=len(raw),
-                     expand_hint="read_debug_evidence(evidence_id, offset, max_chars) returns complete JSON pages.")
+    projected.update(evidence, omitted=omitted)
     if journal is not None:
         journal.append_jsonl("tool_view_usage.jsonl", {"kind": kind, "evidence_id": identity,
             "raw_characters": len(raw), "returned_characters": len(encode(projected))})

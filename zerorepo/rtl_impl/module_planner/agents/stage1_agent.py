@@ -19,7 +19,10 @@ class Stage1Agent(BaseStageAgent):
         self.detected_top = None
         reported_tops = set()
         groups, current, size = [], [], 0
-        for sid, text in sources.read(sources.sections).items():
+        module_flow = task_input.rtl_flow == 'module'
+        sections = (sid for sid, section in sources.sections.items()
+                    if not module_flow or section.get('kind', 'behavior') == 'behavior')
+        for sid, text in sources.read(sections).items():
             if current and size + len(text) > 16000:
                 groups.append(current)
                 current, size = [], 0
@@ -28,12 +31,29 @@ class Stage1Agent(BaseStageAgent):
         if current:groups.append(current)
         for index, refs in enumerate(groups):
             if index == 0:refs = refs + [i['id'] for i in sources.manifest['images']]
+            allowed = set(refs)
+            context = {'original': sources.read(refs), 'fixed_boundary': boundary_summary(partial_artifacts['boundary'])
+                       if module_flow else partial_artifacts['boundary']}
+            if module_flow:
+                context['allowed_source_refs'] = refs
+                context['scope'] = ('Extract only target-module behavior. Public configuration and fixed dependency '
+                                    'interfaces may clarify behavior; cite only the allowed source IDs.')
+
+            def validate(parsed):
+                issues = []
+                for i, requirement in enumerate(parsed.requirements):
+                    unknown = sorted(set(requirement.source_refs) - allowed)
+                    if unknown:
+                        message = 'Use source IDs from the supplied original sections'
+                        if module_flow:
+                            message += '; invalid IDs: ' + ', '.join(unknown)
+                        issues.append(Issue(('requirements', i), message))
+                return issues
+
             result = request(self, Requirements if task_input.required_top_module else Specification,
-                {'original': sources.read(refs), 'fixed_boundary': boundary_summary(partial_artifacts['boundary'])
-                    if task_input.rtl_flow == 'module' else partial_artifacts['boundary']},
+                context,
                 operation=f'requirements_{index+1}', images=task_input.spec_images if index == 0 else None,
-                validate=lambda p: [Issue(('requirements', i), 'Use source IDs from the supplied original sections')
-                    for i, r in enumerate(p.requirements) if set(r.source_refs) - set(refs)])
+                validate=validate)
             offset = len(requirements)
             if getattr(result, 'top_module', None):reported_tops.add(result.top_module)
             requirements.extend(Requirement(id=f'R{offset+i+1}', text=r.text, source_refs=r.source_refs)

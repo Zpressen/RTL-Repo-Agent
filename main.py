@@ -145,6 +145,7 @@ Supported LLM Models:
     )
     parser.add_argument("--rtl-task-context", type=str, default=None,
                         help="Public module-task boundary JSON, used only with one rtl_planner spec.")
+    parser.add_argument("--rtl-top-module", help="Require this DUT top for a standalone RTL planner task.")
     parser.add_argument("--rtl-flow", choices=("repo", "module"), default="repo",
                         help="Select repository architecture planning or fixed-boundary module planning.")
     
@@ -163,6 +164,8 @@ Supported LLM Models:
         parser.error("--rtl-output-dir requires --phase rtl_planner and one --rtl-spec")
     if args.rtl_task_context and (args.phase != "rtl_planner" or not args.rtl_spec):
         parser.error("--rtl-task-context requires --phase rtl_planner and one --rtl-spec")
+    if args.rtl_top_module and (args.phase != "rtl_planner" or not args.rtl_spec or args.rtl_task_context):
+        parser.error("--rtl-top-module requires --phase rtl_planner and one --rtl-spec, without --rtl-task-context")
     return args
 
 
@@ -479,7 +482,7 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                     from zerorepo.rtl_spec_reader import public_testbench_top
                     task_input = PlannerTaskInput(
                         task_id=spec.project_name,
-                        required_top_module=public_testbench_top(spec.spec_file_path) or "",
+                        required_top_module=getattr(args, "rtl_top_module", None) or public_testbench_top(spec.spec_file_path) or "",
                         spec_md_files=[str(spec.spec_file_path.resolve())],
                         spec_images=_discover_spec_images(),
                         project_type="light_repo_spec2rtl",

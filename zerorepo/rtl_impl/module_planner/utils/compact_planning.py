@@ -12,8 +12,9 @@ from pydantic import ValidationError
 from ..schemas.compact import PLANNING_VERSION
 from .artifact_store import atomic_write_json, atomic_write_text
 from .local_repair import fingerprint, strict_json
-from .execution import PlanningBudgetExceeded
+from .execution import FragmentNoProgress, FragmentSpecIncomplete, PlanningBudgetExceeded
 from zerorepo.rpg_gen.base.llm_client import SystemMessage, UserMessage
+from zerorepo.rpg_gen.base.llm_client.errors import LLMRequestTimeoutError
 
 
 from zerorepo.rtl_impl.planning_version import PlanningEnvironmentError
@@ -76,12 +77,19 @@ class SourceIndex:
     def __init__(self, root, task, chunk_chars=6000):
         self.root = Path(root) / "plan/sources"
         self.documents, self.sections = {}, {}
+        roles = task.module_task_context.get("planning_sources") if task.rtl_flow == "module" else None
         entries = []
         for index, source in enumerate(task.spec_md_files, 1):
             text = Path(source).read_bytes().decode("utf-8")
             doc_id = f"D{index}"
             self.documents[doc_id] = text
             locations = [m.start() for m in re.finditer(r"(?m)^#{1,6}\s", text)]
+            typed_source = roles and Path(source).name == roles.get("file")
+            if typed_source:
+                behavior_end, configuration_end = roles["behavior_end"], roles["configuration_end"]
+                if not 0 < behavior_end <= configuration_end <= len(text):
+                    raise ValueError("Invalid module planning source boundaries")
+                locations.extend((behavior_end, configuration_end))
             locations = sorted(set([0, *locations, len(text)]))
             for start, end in zip(locations, locations[1:]):
                 # Split only at line boundaries; original bytes are never summarized away.
@@ -93,7 +101,11 @@ class SourceIndex:
                         if newline > position:
                             stop = newline + 1
                     sid = f"S{len(self.sections)+1}"
-                    self.sections[sid] = {"document": doc_id, "start": position, "end": stop}
+                    section = {"document": doc_id, "start": position, "end": stop}
+                    if typed_source:
+                        section["kind"] = ("behavior" if position < behavior_end else
+                                           "configuration" if position < configuration_end else "interfaces")
+                    self.sections[sid] = section
                     position = stop
             entries.append({"id": doc_id, "original_path": str(Path(source).resolve()),
                             "sha256": hashlib.sha256(text.encode()).hexdigest(), "file": f"{doc_id}.md"})
@@ -102,11 +114,14 @@ class SourceIndex:
                                      "sha256": __import__('hashlib').sha256(Path(p).read_bytes()).hexdigest()}
                                     for i, p in enumerate(task.spec_images, 1)]}
 
-    def freeze(self, task):
+    def freeze(self, task, *, upgrade=None):
         self.root.mkdir(parents=True, exist_ok=True)
         marker = self.root / 'index.json'
         if marker.exists():
-            if json.loads(marker.read_text()) != self.manifest:
+            saved = json.loads(marker.read_text())
+            if upgrade and saved.get('version') == upgrade['from_version']:
+                saved['version'] = PLANNING_VERSION
+            if saved != self.manifest:
                 raise ValueError('Frozen source index modified')
             for entry in [*self.manifest['documents'], *self.manifest['images']]:
                 path = self.root / entry['file']
@@ -199,7 +214,7 @@ def architecture_issues(architecture, *, top, requirements, forbidden=()):
     return issues
 
 
-def skeleton_issues(skeleton, *, name, requirement_ids, interface=""):
+def skeleton_issues(skeleton, *, name, requirement_ids, interface="", repair_shared_declarations=False):
     from zerorepo.rtl_impl.port_contracts import ansi_module_ports
     issues = []
     frame = skeleton.header + "\n" + skeleton.declarations + "\nendmodule\n"
@@ -231,6 +246,7 @@ def skeleton_issues(skeleton, *, name, requirement_ids, interface=""):
                                 'a fragment cannot initialize it later. Use a private lookup function '
                                 'inside its implementation block for a deferred ROM table.'))
     owners = {}
+    missing_signal_uses = {}
     for i, block in enumerate(blocks):
         if ids.count(block.id) != 1:
             issues.append(Issue(("blocks", i), f"Duplicate block ID {block.id}"))
@@ -240,7 +256,10 @@ def skeleton_issues(skeleton, *, name, requirement_ids, interface=""):
             issues.append(Issue(("blocks", i), "Unknown block dependency"))
         for signal in block.reads + block.writes:
             if signal not in known:
-                issues.append(Issue(("blocks", i), f"Shared signal {signal} must be declared in the skeleton; private locals need no planning entry"))
+                if repair_shared_declarations:
+                    missing_signal_uses.setdefault(signal, set()).add(i)
+                else:
+                    issues.append(Issue(("blocks", i), f"Shared signal {signal} must be declared in the skeleton; private locals need no planning entry"))
         for signal in block.writes:
             if signal in constants:
                 issues.append(Issue(("blocks", i), f"Cannot drive parameter constant {signal}"))
@@ -258,6 +277,16 @@ def skeleton_issues(skeleton, *, name, requirement_ids, interface=""):
                 issues.append(Issue(("blocks", i), "Clock event must be posedge/negedge followed by a signal"))
             elif event.split()[-1] not in known:
                 issues.append(Issue(("blocks", i), f"Undeclared clock/reset: {event}"))
+    for signal, uses in missing_signal_uses.items():
+        if len(uses) == 1:
+            index = next(iter(uses))
+            issues.append(Issue(("blocks", index), f"Shared signal {signal} is undeclared; "
+                                "remove it from the block boundary if it is private or a typo"))
+            continue
+        readers = ', '.join(blocks[i].id for i in sorted(uses) if signal in blocks[i].reads)
+        writers = ', '.join(blocks[i].id for i in sorted(uses) if signal in blocks[i].writes)
+        issues.append(Issue(("declarations",), f"Declare shared signal {signal}; "
+                            f"read by {readers or 'none'}, written by {writers or 'none'}"))
     if not issues:
         try:order_graph({b.id: b.depends_on for b in blocks})
         except ValueError as exc:issues.append(Issue(("blocks",), str(exc)))
@@ -351,7 +380,7 @@ def planning_response(raw):
         raise ValueError('Return one planning tool call per response')
     invocation = children[0]
     name = invocation.attrib.get('name')
-    if name not in {'read_spec', 'read_context', 'read_header', 'query_rtl_kg'}:
+    if name not in {'read_spec', 'read_context', 'read_header', 'read_dependency_interface', 'query_rtl_kg'}:
         raise ValueError('Unknown planning tool')
     result = {'tool': name}
     for parameter in invocation:
@@ -364,21 +393,76 @@ def planning_response(raw):
     return result
 
 
+def fragment_lookup_keys(call):
+    ids = call.get('ids')
+    if call['tool'] == 'read_spec' and isinstance(ids, list) and ids and all(isinstance(s, str) for s in ids):
+        return [f'spec:{sid}' for sid in dict.fromkeys(ids)]
+    return [f'{call["tool"]}:{fingerprint(call)}']
+
+
+def fragment_tool_context(progress, context):
+    original = context.get('original', {})
+    return {key: value for key, value in progress.lookups.items()
+            if not (key.startswith('spec:') and key.removeprefix('spec:') in original)}
+
+
+def project_module_payload(payload, system, limit, *, preserve_original=False):
+    """Fit optional evidence without truncating declarations, feedback or source sections."""
+    projected = {**payload, 'context': dict(payload['context'])}
+
+    def fits():
+        return len(system) + len(json_text(projected)) <= limit
+
+    for key in ('retrieved_context', 'original'):
+        if fits():
+            return projected
+        if key != 'original' or not preserve_original:
+            projected['context'].pop(key, None)
+    if fits():
+        return projected
+    if 'tool_results' in projected:
+        results = projected['tool_results'] = dict(projected['tool_results'])
+        if results:
+            projected['omitted_tool_results'] = 'Some lookups were omitted. Request only the evidence needed now.'
+            for key in tuple(results):
+                if fits():
+                    break
+                del results[key]
+    if not fits() and 'tool_result' in projected:
+        projected['tool_result'] = {'error': 'Lookup exceeded the remaining context. Request fewer source IDs, '
+                                              'specific macro symbols, or a line range.'}
+    return projected
+
+
 def request(agent, model, context, *, operation, module="", validate=None, repair_context=None, images=None, max_api_attempts=None,
-            code_only=False):
+            code_only=False, defer_timeout=False, system_role=None):
     """Use existing request executor/journal; correct one entity without replaying the design."""
     executor = agent.llm_client.executor
+    system_role = system_role or agent.system_role
+    module_flow = getattr(agent, 'rtl_flow', 'repo') == 'module'
     supplied = agent.context_provider.get_stage_context(agent.stage_name, agent.compact_task,
         {'module': module, 'operation': operation, 'current': context})
     if supplied:context = {**context, 'retrieved_context': supplied}
     with executor.node(agent.stage_name, module, operation,
                        {"version": PLANNING_VERSION, "context": context, "schema": model.model_json_schema(),
-                        'system_role': agent.system_role}) as node:
+                        'system_role': system_role}) as node:
         candidate = node.state.candidate
+        if code_only and node.state.legacy_checkpoint and node.state.status == 'failed':
+            error = node.state.last_error
+            if ('reasoning_timeout' in error or 'planning budget exhausted' in error.casefold()
+                    or node.state.api_attempts >= executor.max_attempts):
+                raise FragmentNoProgress(f'Deferred from original planner: {error}',
+                                         stage=agent.stage_name, module=module, operation=operation)
         issues = [Issue(tuple(i["path"]), i["message"]) for i in node.state.issues]
+        fragment = node.state.fragment_progress if code_only else None
+        retry_timeout = code_only and not defer_timeout and agent.llm_client.request_policy.get('stages', {}).get(
+            agent.stage_name, {}).get('retry_reasoning_timeout_once') is True
         if candidate is not None:
             try:
                 parsed = model.model_validate(candidate)
+                if fragment is not None and validate is not None:
+                    fragment.compiler_checks += 1
+                    node.save()
                 issues = validate(parsed) if validate else []
                 if not issues:
                     executor.reuse(agent.stage_name, module, operation)
@@ -386,6 +470,7 @@ def request(agent, model, context, *, operation, module="", validate=None, repai
             except ValidationError as exc:
                 issues = [Issue(tuple(e["loc"]), e["msg"]) for e in exc.errors()]
         tool_result = None
+        recovery_request = False
         limit = min(executor.max_attempts, max_api_attempts or executor.max_attempts)
         while node.state.api_attempts < limit and node.remaining > 0:
             scope = repair_scope(candidate, issues) if candidate is not None and issues else [()]
@@ -410,20 +495,62 @@ def request(agent, model, context, *, operation, module="", validate=None, repai
                 if issues:payload["errors"] = [i.to_dict() for i in issues]
                 category = "correction" if issues else ("tool_followup" if tool_result is not None else "initial")
             if tool_result is not None:payload["tool_result"] = tool_result
+            if fragment is not None:
+                collected = fragment_tool_context(fragment, payload['context'])
+                if len(collected) > 1 or (collected and tool_result is None):
+                    payload['tool_results'] = collected
+                    if tool_result is not None and not {'error', 'format_error', 'replacement_error'}.intersection(tool_result):
+                        payload.pop('tool_result', None)
+                if code_correction or fragment.submit_only:
+                    payload['response_mode'] = 'submit_code' if fragment.submit_only else 'correct_code'
+                if recovery_request:
+                    payload['request_recovery'] = 'The previous response timed out before any code. Answer directly and concisely.'
+                    category = 'reasoning_retry'
             memory = agent._create_stage_memory()
-            memory.add_message(SystemMessage(content=agent.system_role +
+            system = system_role + (
                 '\nReturn JSON only. No runtime metadata, confidence or formal obligations. '
                 'Use read_spec/source IDs or read_context/module/block IDs on demand: '
                 '{"tool":"read_spec","ids":["S1"]} or {"tool":"read_context","module":"name","block":"id"}. '
                 'List source locations with {"tool":"read_spec","ids":[]}; read a frozen public header '
                 'with {"tool":"read_header","name":"config.v"}. '
-                'Query the scoped graph with {"tool":"query_rtl_kg","module":"name"}.'))
+                'Query the scoped graph with {"tool":"query_rtl_kg","module":"name"}.')
+            if code_correction:
+                system += ('\nCorrect the reported issue and return the entire fragment as {"code":"..."}. '
+                           'If the frozen inputs omit a necessary design value, return '
+                           '{"missing_spec":"state the exact missing condition or value"}.')
+            if fragment is not None and fragment.submit_only:
+                system += '\nSubmit your response now using the evidence already provided. No further tool requests.'
+            if module_flow:
+                system += ('\nRead a single frozen interface with {"tool":"read_dependency_interface","module":"name"}. '
+                           'For a long interface use start_line and line_count. Read only needed macro definitions '
+                           'with {"tool":"read_header","name":"config.v","symbols":["MACRO"]}.')
+                payload = project_module_payload(payload, system, executor.max_prompt_chars,
+                                                 preserve_original=agent.stage_name == 'stage1_contracts')
+                node.state.prompt_budget.update(
+                    components={key: len(json_text(value)) for key, value in payload.items() if key != 'context'},
+                    context_sections={key: len(json_text(value)) for key, value in payload['context'].items()})
+            memory.add_message(SystemMessage(content=system))
             prompt = json_text(payload)
             memory.add_message(UserMessage(content=prompt))
             node.state.content_rounds += 1
             node.state.targets = {'paths': [list(p) for p in scope], 'full': bool(issues and scope == [()])}
             node.save()
-            raw = agent._complete_public(memory=memory, images=images, module=module, attempt=node.state.content_rounds)
+            try:
+                raw = agent._complete_public(memory=memory, images=images, module=module, attempt=node.state.content_rounds)
+            except LLMRequestTimeoutError as exc:
+                if (not retry_timeout or fragment.reasoning_retry_used or node.state.api_attempts >= limit
+                        or exc.diagnostics.get('timeout_reason') != 'reasoning_timeout'
+                        or exc.diagnostics.get('content_chars') != 0):
+                    raise
+                deadline = agent.llm_client.request_options(stage=agent.stage_name, module=module).reasoning_timeout_seconds
+                if deadline is None or node.remaining <= deadline:
+                    raise
+                fragment.reasoning_retry_used = True
+                recovery_request = True
+                node.save()
+                agent.logger.info('Retrying %s/%s after a reasoning timeout with no body', module, operation)
+                continue
+            recovery_request = False
             record_payload(agent.output_root, stage=agent.stage_name, module=module, operation=operation,
                            category=category, payload=payload, raw=raw)
             try:
@@ -439,22 +566,73 @@ def request(agent, model, context, *, operation, module="", validate=None, repai
                 continue
             for key in ("_public_start", "_public_progress"):
                 if isinstance(output, dict):output.pop(key, None)
+            if code_correction and isinstance(output, dict) and set(output) == {'missing_spec'}:
+                detail = output['missing_spec']
+                if isinstance(detail, str) and detail.strip():
+                    raise FragmentSpecIncomplete(f'Incomplete fragment specification for {module}/{operation}: {detail.strip()[:1000]}',
+                                                 stage=agent.stage_name, module=module, operation=operation)
             if isinstance(output, dict) and "tool" in output:
                 # Valid tool requests are not malformed design candidates.
                 if candidate is None:issues = []
+                if fragment is not None:
+                    fragment.lookup_requests += 1
+                    if fragment.submit_only:
+                        raise FragmentNoProgress(f'Fragment {module}/{operation} requested another lookup after being asked to submit code',
+                                                 stage=agent.stage_name, module=module, operation=operation)
+                    keys = fragment_lookup_keys(output)
+                    available = fragment.lookups
+                    if module_flow:
+                        tool_evidence = payload.get('tool_result', {})
+                        available = {key for key, value in fragment.lookups.items()
+                                     if key in payload.get('tool_results', {}) or value == tool_evidence
+                                     or (key.startswith('spec:') and key.removeprefix('spec:') in tool_evidence)}
+                    already_available = all(key in available or
+                        (key.startswith('spec:') and key.removeprefix('spec:') in payload['context'].get('original', {}))
+                        for key in keys)
+                    if already_available:
+                        fragment.submit_only = True
+                        tool_result = {'error': 'This information is already in the supplied evidence. Submit the code now.'}
+                        node.inspect(candidate, issues, node.state.targets)
+                        continue
+                    if code_correction:
+                        fragment.submit_only = True
+                    if all(key.startswith('spec:') for key in keys):
+                        output = {**output, 'ids': [key.removeprefix('spec:') for key in keys
+                                                   if key not in available
+                                                   and key.removeprefix('spec:') not in payload['context'].get('original', {})]}
                 try:tool_result = agent.compact_tools(output)
                 except (ValueError, KeyError, TypeError) as exc:tool_result = {'error': str(exc)}
                 if '_images' in tool_result:
                     images = tool_result.pop('_images')
+                if fragment is not None:
+                    for key in keys:
+                        if key.startswith('spec:') and key.removeprefix('spec:') in tool_result:
+                            fragment.lookups[key] = {key.removeprefix('spec:'): tool_result[key.removeprefix('spec:')]}
+                        elif not key.startswith('spec:') or 'error' in tool_result:
+                            fragment.lookups[key] = tool_result
                 node.inspect(candidate, issues, node.state.targets)
                 continue
             try:
                 proposed = output if code_correction else apply_replacements(candidate, output, scope)
                 parsed = model.model_validate(proposed)
+                if fragment is not None:
+                    tool_result = None
+                    fragment.code_candidates += 1
+                    current = fingerprint(dump(parsed))
+                    if code_correction and current == fragment.validated_fingerprint:
+                        raise FragmentNoProgress(f'Fragment {module}/{operation} returned the same rejected code',
+                                                 stage=agent.stage_name, module=module, operation=operation)
+                    fragment.compiler_checks += validate is not None
+                    fragment.validated_fingerprint = current
                 # A validator/tool interruption must retain the response which
                 # was actually paid for, so resume can recheck it without I/O.
                 node.inspect(dump(parsed), issues, node.state.targets)
                 proposed_issues = validate(parsed) if validate else []
+                if fragment is not None and proposed_issues:
+                    if code_correction:
+                        node.inspect(dump(parsed), proposed_issues)
+                        raise FragmentNoProgress(f'Local correction did not resolve {module}/{operation}',
+                                                 stage=agent.stage_name, module=module, operation=operation)
                 candidate, issues = dump(parsed), proposed_issues
             except ValidationError as exc:
                 candidate = proposed

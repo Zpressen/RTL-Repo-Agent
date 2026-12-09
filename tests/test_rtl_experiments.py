@@ -160,6 +160,34 @@ def test_resume_continues_three_runs_with_new_budgets_and_preserves_history(sand
         assert "test-only-credential" not in Path(state["config"]).read_text()
 
 
+def test_in_place_resume_reports_only_the_latest_failure(sandbox):
+    directory, _ = interrupted_zerorepo_batch(sandbox)
+    record = read_json(directory / "manifest.json")["runs"][0]
+    attempt = Path(record["directory"])
+    state_path = attempt / "experiment.json"
+    state = read_json(state_path)
+    atomic_json(state_path, {**state, "started_at": time.time()})
+    stderr = attempt / "logs/stderr.log"
+    old_error = "[ERROR] Invalid option: --xml-only\n"
+    stderr.write_text(old_error)
+    (attempt / "logs/stdout.log").write_text("Earlier agent output\n")
+
+    launcher = sandbox["root"] / "python_stub"
+    launcher.write_text(launcher.read_text().replace(
+        "    rtl=workspace/'generate/rtl'",
+        "    print('[ERROR] DeepSeek authentication failed (HTTP 401)', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "    rtl=workspace/'generate/rtl'",
+    ))
+    result = run([sys.executable, str(SCRIPT), "resume", "--batch", str(directory)])
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "DeepSeek authentication failed (HTTP 401)" in result.stdout
+    assert "Invalid option: --xml-only" not in result.stdout
+    assert stderr.read_text().startswith(old_error)
+    assert read_json(state_path)["resume_count"] == 1
+
+
 @pytest.mark.parametrize("field,value", [("model", "different"), ("temperature", .2), ("max_tokens", 123)])
 def test_resume_rejects_model_parameter_changes_before_creating_attempt(sandbox, field, value):
     directory, config = interrupted_zerorepo_batch(sandbox)
@@ -358,6 +386,33 @@ def test_model_slugs_credentials_and_pid_reuse():
     assert observed["execution_status"] == "interrupted"
 
 
+@pytest.mark.parametrize("model, direct", [("deepseek-ai/DeepSeek-V3", True), ("test/model", False)])
+def test_worker_proxy_environment_depends_on_model(sandbox, monkeypatch, model, direct):
+    proxy = "http://127.0.0.1:62088"
+    proxy_variables = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+    for key in proxy_variables:
+        monkeypatch.setenv(key, proxy)
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    sandbox["config"]["llm"]["model"] = model
+    sandbox["config"]["experiments"]["agents"]["fake_a"]["env"]["HTTPS_PROXY"] = proxy
+    sandbox["path"].write_text(yaml.safe_dump(sandbox["config"]))
+    result_path = sandbox["root"] / "proxy_environment.json"
+    (sandbox["root"] / "fake_agent.py").write_text(f'''
+from pathlib import Path
+import json, os
+keys = {sorted(proxy_variables | {"NO_PROXY"})!r}
+environment = {{key: os.environ.get(key) for key in keys}}
+Path({str(result_path)!r}).write_text(json.dumps(environment))
+''' + FAKE_AGENT)
+
+    result = run(command(sandbox))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = dict.fromkeys(proxy_variables, None if direct else proxy)
+    expected["NO_PROXY"] = "localhost"
+    assert read_json(result_path) == expected
+
+
 @pytest.mark.parametrize("agent", ["zerorepo", "codex", "claude_code"])
 def test_native_adapters_shared_model_private_config_and_prompt(sandbox, agent, monkeypatch):
     config = load_config(sandbox["path"])
@@ -368,11 +423,13 @@ def test_native_adapters_shared_model_private_config_and_prompt(sandbox, agent, 
         (directory / folder).mkdir(parents=True)
     monkeypatch.setenv("OPENAI_MODEL", "wrong-model")
     monkeypatch.setenv("ZEROREPO_CODEX_MODEL", "wrong-model")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:62088")
     state = {"directory": str(directory), "python": sys.executable, "agent": agent, "task": "good", "repeat": 1,
              "attempt": 1, "batch_id": "batch", "run_id": "good--"+agent+"--001", "spec_name": "spec.md",
              "verifier_name": "check_verify.py", "task_descriptor": str(directory / "descriptor.json"),
              "toolchain_bin": config["experiments"]["toolchain_bin"]}
     launch = adapters.prepare(state, config)
+    assert "HTTPS_PROXY" not in launch["env"]
     assert "wrong-model" not in json.dumps(launch["command"])
     assert "test-only-credential" not in json.dumps(launch["command"])
     assert "test-only-credential" not in (directory / "runtime/config.yaml").read_text()

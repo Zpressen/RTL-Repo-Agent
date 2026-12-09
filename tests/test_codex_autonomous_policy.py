@@ -135,6 +135,24 @@ def test_old_overspent_session_is_preserved_without_reset(session):
         restored.close()
 
 
+def test_explicit_repair_limit_extension_preserves_used_trials(session):
+    session.validation_trials = 30
+    session.close()
+
+    descriptor = session.descriptor.model_copy(update={'validation_limit_override': 45})
+    resumed = CodexDebugSession(descriptor, reviewer=session.reviewer)
+    try:
+        budgets = resumed.get_debug_status()['budgets']
+        assert budgets['validation_trials'] == 30
+        assert budgets['max_validation_trials'] == 45
+        assert budgets['remaining_validation_trials'] == 15
+        descriptor.top_rtl.write_text(EDITED_RTL)
+        assert resumed.validate_rtl_changes('evaluate')['status'] == 'evaluated'
+        assert resumed.validation_trials == 31
+    finally:
+        resumed.close()
+
+
 def test_custom_backend_still_rejects_lint_failed_accept(run_descriptor, monkeypatch):
     class CustomReviewer(FakeReviewer):
         def verification_context(self): return nullcontext()

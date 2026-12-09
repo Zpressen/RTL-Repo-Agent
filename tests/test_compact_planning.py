@@ -15,7 +15,7 @@ from zerorepo.rtl_impl.module_planner.utils.compact_planning import (
 from zerorepo.rtl_impl.module_planner.agents.stage5_agent import fragment_issues
 from zerorepo.rtl_impl.debug_agent.debug_runner import RtlDebugConfig
 from zerorepo.rtl_impl.debug_agent.system_debug_runner import SystemDebugResult
-from zerorepo.rtl_impl.planning_version import require_batch_version
+from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, require_batch_version
 
 
 class FakeModel:
@@ -29,8 +29,6 @@ class FakeModel:
         op, c = p['operation'], p.get('context', {})
         if op.startswith('requirements'):
             return {'requirements': [{'text': 'Invert the input, then drive y.', 'source_refs': [next(iter(c['original']))]}]}
-        if op == 'internal_responsibilities':
-            return {'responsibilities': [{'goal': 'Compute inversion', 'requirement_refs': ['R1']}]}
         if op == 'three_candidates':
             return {'candidates': [{'modules': [
                 {'name': 'top', 'goal': 'connect child', 'requirement_refs': ['R1'], 'children': [f'leaf{i}']},
@@ -96,11 +94,43 @@ def test_bad_shared_declaration_is_locally_repaired_before_fragment_generation(t
     model = BadFrame()
     task, runner = task_and_runner(tmp_path, model)
     runner.run(task, end_stage='stage6')
-    assert [p['operation'] for p in model.calls] == ['requirements_1', 'internal_responsibilities',
-        'skeleton', 'replace_entities', 'fragment_compute']
+    assert [p['operation'] for p in model.calls] == ['requirements_1', 'skeleton',
+        'replace_entities', 'fragment_compute']
     saved = json.loads((tmp_path/'out/plan/stage3/modules/dut/skeleton.json').read_text())
     assert saved['declarations'] == 'wire [3:0] scratch;'
     assert not (tmp_path/'out/plan/state/module_environment_error.json').exists()
+
+
+def test_missing_cross_block_signal_can_be_repaired_in_declarations(tmp_path):
+    producer = {"id": "compute", "kind": "combinational", "goal": "Invert a",
+                "reads": ["a"], "writes": ["intermediate"], "requirement_refs": ["R1"]}
+    consumer = {"id": "drive", "kind": "combinational", "goal": "Drive y from intermediate",
+                "reads": ["intermediate"], "writes": ["y"], "depends_on": ["compute"],
+                "requirement_refs": ["R1"]}
+
+    class MissingSignal(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            p = json.loads(user_prompt)
+            if p["operation"] == "replace_entities":
+                self.calls.append(p)
+                assert [entity["path"] for entity in p["entities"]] == [["declarations"]]
+                assert len(p["errors"]) == 1
+                assert all(name in p["errors"][0]["message"] for name in ("intermediate", "compute", "drive"))
+                return {"replacements": [{"path": ["declarations"], "value": "wire intermediate;"}]}
+            result = super().__call__(system_prompt, user_prompt, images)
+            if p["operation"] == "skeleton":
+                result["blocks"] = [producer, consumer]
+            return result
+
+    model = MissingSignal()
+    task, runner = task_and_runner(tmp_path, model)
+    runner.run(task, end_stage="stage4")
+    saved = json.loads((tmp_path / "out/plan/stage3/modules/dut/skeleton.json").read_text())
+    assert saved["declarations"] == "wire intermediate;"
+    assert [(block["id"], block["writes"]) for block in saved["blocks"]] == [
+        ("compute", ["intermediate"]), ("drive", ["y"]),
+    ]
+    assert [p["operation"] for p in model.calls] == ["requirements_1", "skeleton", "replace_entities"]
 
 
 def test_sd_bd_macro_references_are_repaired_using_original_read_only_header(tmp_path):
@@ -114,10 +144,12 @@ def test_sd_bd_macro_references_are_repaired_using_original_read_only_header(tmp
         def __call__(self, system_prompt, user_prompt, images=None):
             p = json.loads(user_prompt)
             if p['operation'] in {'skeleton', 'replace_entities'}:
-                assert p['context']['public_headers'] == {'sd_defines.v': contents}
+                assert 'public_headers' not in p['context']
             if p['operation'] == 'replace_entities':
                 self.calls.append(p)
                 assert [e['path'] for e in p['entities']] == [['declarations']]
+                values = p['context']['referenced_public_macro_definitions']['sd_defines.v']
+                assert [value['definition'] for value in values] == contents.splitlines()
                 return {'replacements': [{'path': ['declarations'], 'value': fixed}]}
             result = super().__call__(system_prompt, user_prompt, images)
             if p['operation'] == 'skeleton':result['declarations'] = bad
@@ -216,11 +248,13 @@ def test_module_stages_and_zero_model_stage4(tmp_path):
     task, runner = task_and_runner(tmp_path, model)
     result = runner.run(task, end_stage='stage6')
     ops = [p['operation'] for p in model.calls]
-    assert ops == ['requirements_1', 'internal_responsibilities', 'skeleton', 'fragment_compute']
+    assert ops == ['requirements_1', 'skeleton', 'fragment_compute']
     # Specs are available once as original sections. Stage1 does not receive a
     # second copy of every frozen target/dependency interface in its boundary.
     assert model.calls[0]['context']['fixed_boundary'] == {'top_module': 'dut', 'external_modules': ['fixed']}
     assert result.schema_version == PLANNING_VERSION
+    identity = json.loads((tmp_path / 'out/plan/state/planning_version.json').read_text())
+    assert identity['rtl_flow_version'] == MODULE_FLOW_VERSION
     plan = json.loads((tmp_path / 'out/plan/stage4/modules/dut/tasks.json').read_text())
     assert plan == {'module': 'dut', 'block_ids': ['compute']}
     for p in model.calls:
@@ -301,6 +335,78 @@ def test_large_original_is_not_repeated_for_each_fragment(tmp_path):
     assert len(json.dumps(call)) < 2000
     assert 'Unrelated module documentation.' not in json.dumps(call)
     assert runner._partial['sources'].read(['S1'])['S1'].startswith('# Behavior')
+
+
+@pytest.mark.parametrize('name,direct,distant', [
+    ('e203_cpu_top', {'e203_cpu', 'e203_srams'}, 'e203_core'),
+    ('e203_cpu', {'e203_reset_ctrl', 'e203_clk_ctrl', 'e203_irq_sync', 'e203_subsys_nice_core',
+                  'e203_core', 'e203_itcm_ctrl', 'e203_dtcm_ctrl'}, 'e203_exu'),
+])
+def test_real_module_planning_requests_use_scoped_frozen_inputs(tmp_path, monkeypatch, name, direct, distant):
+    from zerorepo.experiments.realbench import discover, snapshot
+    from zerorepo.rtl_impl.module_planner.agents import stage3_agent
+    from zerorepo.rtl_impl.module_planner.utils import compiler_check
+
+    dataset = Path(__file__).resolve().parents[1] / 'RealBench'
+    public = tmp_path / 'input'
+    record = discover(dataset)[name]
+    snapshot(record, public, tmp_path / 'oracle', module_planning=True)
+    spec = public / (name + '.md')
+    boundary = json.loads((public / 'task_context.json').read_text())
+    compiler_calls = []
+
+    def compiler(code, *, interfaces, **kwargs):
+        compiler_calls.append(set(interfaces))
+        return {'status': 'pass'}
+
+    monkeypatch.setattr(compiler_check, 'check_compiler', compiler)
+    monkeypatch.setattr(stage3_agent, 'check_compiler', compiler)
+
+    def model(system_prompt, user_prompt, images=None):
+        payload = json.loads(user_prompt)
+        assert len(system_prompt) + len(user_prompt) < 256000
+        context = payload['context']
+        if payload['operation'].startswith('requirements_'):
+            assert list(context['original']) == context['allowed_source_refs']
+            assert all('### Fixed dependency interfaces' not in v for v in context['original'].values())
+            return {'requirements': [{'text': 'Honor the specified interface behavior.',
+                                      'source_refs': [next(iter(context['original']))]}]}
+        assert payload['operation'] == 'skeleton'
+        assert set(context['child_interfaces']) == direct
+        assert 'original' not in context and 'public_headers' not in context
+        return {'declarations': '', 'blocks': [{'id': 'wiring', 'kind': 'instance', 'goal': 'Wire the target.',
+                                               'requirement_refs': ['R1']}]}
+
+    task = PlannerTaskInput(task_id=name, spec_md_files=[str(spec)], rtl_flow='module',
+                            module_task_context=boundary)
+    runner = PlannerRunner(output_root=tmp_path / 'out', llm_backend=model, debug_config=RtlDebugConfig(enabled=False))
+    decision = runner.run(task, end_stage='stage2')
+    assert decision['responsibilities']['responsibilities'] == [{'goal': 'Wire the target.', 'requirement_refs': ['R1']}]
+    assert compiler_calls == [set(boundary['dependency_interfaces'])] * 2
+    assert runner._tool({'tool': 'read_dependency_interface', 'module': distant})['declaration'] == (
+        boundary['dependency_interfaces'][distant])
+    assert 'error' in runner._tool({'tool': 'read_dependency_interface', 'module': 'unavailable'})
+    frozen = tmp_path / 'out/plan/sources/D1.md'
+    assert frozen.read_bytes() == spec.read_bytes()
+    assert spec.read_text()[:boundary['planning_sources']['behavior_end']] == Path(record['spec']).read_text()
+
+
+def test_oversized_module_lookup_is_bounded_before_model_followup():
+    from zerorepo.rtl_impl.module_planner.utils.compact_planning import project_module_payload
+
+    payload = {'context': {'fixed_interface': 'module dut(input a, output y); endmodule',
+                           'original': {'S1': 'verbatim original' * 100}},
+               'entities': [{'path': ['declarations'], 'value': 'wire q;'}],
+               'errors': [{'message': 'Unconnected declaration'}],
+               'tool_result': {'declaration': 'verbatim lookup' * 100}}
+    fitted = project_module_payload(payload, 'system', 400)
+    assert len(json.dumps(fitted)) + len('system') < 400
+    assert 'original' not in fitted['context']
+    assert fitted['context']['fixed_interface'] == payload['context']['fixed_interface']
+    assert fitted['entities'] == payload['entities'] and fitted['errors'] == payload['errors']
+    assert 'exceeded' in fitted['tool_result']['error']
+    assert 'original' in project_module_payload(payload, 'system', 400, preserve_original=True)['context']
+    assert 'original' in payload['context'] and 'declaration' in payload['tool_result']
 
 
 @pytest.mark.parametrize('kind,clocks,valid', [('constant', [], True), ('combinational', [], True),
@@ -406,6 +512,11 @@ def test_legacy_rejected_without_rewriting_checkpoint(tmp_path):
     assert old.read_text() == '{"schema_version":"contracts_v1"}'
     with pytest.raises(ValueError, match='Legacy'):require_batch_version({'runs': [{'agent': 'zerorepo'}]})
     require_batch_version({'runs': [{'agent': 'codex'}]})
+    manifest = {'runs': [{'agent': 'zerorepo'}], 'planning_version': PLANNING_VERSION}
+    require_batch_version({**manifest, 'rtl_flow': 'repo'})
+    require_batch_version({**manifest, 'rtl_flow': 'module', 'rtl_flow_version': MODULE_FLOW_VERSION})
+    with pytest.raises(ValueError, match='Legacy ZeroRepo module batch'):
+        require_batch_version({**manifest, 'rtl_flow': 'module', 'rtl_flow_version': 'module_flow_v1'})
 
 
 def test_local_replacement_cannot_modify_other_entities():
@@ -444,7 +555,7 @@ def test_ignored_metadata_does_not_trigger_generation_retry(tmp_path):
     model = Extra()
     task, runner = task_and_runner(tmp_path, model)
     runner.run(task, end_stage='stage6')
-    assert len(model.calls) == 4
+    assert len(model.calls) == 3
     for path in (tmp_path / 'out/plan/stage3').rglob('*.json'):
         assert 'confidence' not in path.read_text()
     assert 'header' not in next(p for p in model.calls if p['operation'] == 'skeleton')['schema']['properties']
@@ -498,11 +609,11 @@ def test_required_fragment_kg_failure_resumes_without_model_regeneration(tmp_pat
     task, runner = task_and_runner(tmp_path, model, kg=kg)
     with pytest.raises(PlanningEnvironmentError, match='fragment KG'):
         runner.run(task, end_stage='stage6')
-    assert len(model.calls) == 4
+    assert len(model.calls) == 3
     assert (tmp_path / 'out/generate/fragments/dut/compute.v').is_file()
     result = runner.run(task, resume=True, end_stage='stage6')
     assert result.status == 'completed'
-    assert len(model.calls) == 4
+    assert len(model.calls) == 3
     assert len(kg.deltas) == 1
 
 
@@ -676,7 +787,7 @@ def test_real_main_initializes_kg_before_compact_planning_and_resumes(tmp_path, 
     try:
         assert entry.run_zerorepo(args, logger)
         assert initialized == [workspace / 'plan/state/kg/rtl_kg_state.json']
-        assert [p['operation'] for p in backend.calls] == ['requirements_1', 'internal_responsibilities', 'skeleton']
+        assert [p['operation'] for p in backend.calls] == ['requirements_1', 'skeleton']
         assert (workspace / 'plan/stage4/modules/dut/tasks.json').is_file()
         before = len(backend.calls)
         args.resume = True
@@ -705,7 +816,7 @@ def test_vendor_xml_read_spec_executes_without_format_repair(tmp_path, wrapper):
     assert 'S1' in followup['tool_result'] and 'errors' not in followup
     rows = [json.loads(line) for line in (tmp_path / 'out/plan/payload_usage.jsonl').read_text().splitlines()]
     assert rows[-1]['category'] == 'tool_followup'
-    assert len(model.calls) == 5
+    assert len(model.calls) == 4
 
 
 def test_valid_tool_call_clears_a_prior_format_error(tmp_path):
@@ -934,6 +1045,120 @@ def test_code_only_correction_still_rejects_shared_driver_violation(tmp_path):
     assert not (tmp_path / 'out/generate/fragments/dut/compute.v').exists()
 
 
+@pytest.mark.parametrize('outcome', ['corrected', 'missing_spec', 'repeated_lookup'])
+def test_fragment_macro_repair_leaves_lookup_loop(tmp_path, outcome):
+    from zerorepo.rtl_impl.module_planner.utils.execution import FragmentNoProgress, FragmentSpecIncomplete
+
+    class Model(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            payload = json.loads(user_prompt)
+            if payload['operation'] != 'fragment_compute':
+                return super().__call__(system_prompt, user_prompt, images)
+            self.calls.append(payload)
+            if 'errors' not in payload:
+                return {'code': 'assign y = (a == `OK);'}
+            assert 'not defined' in payload['errors'][0]['message']
+            assert payload['context']['original']
+            if payload['response_mode'] == 'correct_code':
+                return {'tool': 'read_spec', 'ids': list(payload['context']['original'])}
+            if outcome == 'repeated_lookup':
+                return {'tool': 'read_spec', 'ids': list(payload['context']['original'])}
+            if outcome == 'missing_spec':
+                return {'missing_spec': 'The specification does not define the value of OK.'}
+            return {'code': "assign y = (a == 1'b0);"}
+
+    task, runner = task_and_runner(tmp_path, Model())
+    if outcome == 'corrected':
+        runner.run(task, end_stage='stage5')
+    else:
+        error = FragmentSpecIncomplete if outcome == 'missing_spec' else FragmentNoProgress
+        with pytest.raises(error):
+            runner.run(task, end_stage='stage5')
+    node = next(json.loads(path.read_text()) for path in (tmp_path / 'out/plan/state/execution').glob('*.json')
+                if json.loads(path.read_text())['operation'] == 'fragment_compute')
+    assert node['api_attempts'] == 3
+    assert node['fragment_progress']['code_candidates'] == (2 if outcome == 'corrected' else 1)
+    assert node['fragment_progress']['compiler_checks'] == (2 if outcome == 'corrected' else 1)
+
+
+@pytest.mark.parametrize('enabled,timeouts,body_chars,expected_calls', [
+    (False, 1, 0, 1), (True, 1, 0, 2), (True, 2, 0, 2), (True, 1, 1, 1),
+])
+def test_stage5_retries_only_zero_body_reasoning_timeout_once(tmp_path, enabled, timeouts, body_chars, expected_calls):
+    from zerorepo.rpg_gen.base.llm_client.errors import LLMRequestTimeoutError
+
+    class Model(FakeModel):
+        failures = timeouts
+
+        def __call__(self, system_prompt, user_prompt, images=None):
+            payload = json.loads(user_prompt)
+            if payload['operation'] == 'fragment_compute' and self.failures:
+                self.calls.append(payload)
+                self.failures -= 1
+                raise LLMRequestTimeoutError('reasoning timeout', timeout_reason='reasoning_timeout',
+                                             content_chars=body_chars)
+            return super().__call__(system_prompt, user_prompt, images)
+
+    model = Model()
+    task, runner = task_and_runner(tmp_path, model)
+    runner.llm_client.request_policy = {'stages': {'stage5_codegen': {'retry_reasoning_timeout_once': enabled}}}
+    if enabled and timeouts == 1 and not body_chars:
+        runner.run(task, end_stage='stage5')
+    else:
+        with pytest.raises(LLMRequestTimeoutError):
+            runner.run(task, end_stage='stage5')
+    calls = [payload for payload in model.calls if payload['operation'] == 'fragment_compute']
+    assert len(calls) == expected_calls
+    if expected_calls == 2:
+        assert 'request_recovery' in calls[1]
+
+
+def test_fragment_fallback_preserves_bit_target_index_reads_and_source_lines(tmp_path):
+    (tmp_path / 'public.vh').write_text('`define EXTRA_PORT\n')
+    skeleton = Skeleton(header="""module dut(input [1:0] i, input d,
+`ifdef EXTRA_PORT
+  input extra,
+`endif
+  output reg [3:0] y);""",
+        blocks=[Block(id='b', kind='combinational', goal='drive one bit', reads=['i', 'd'], writes=['y'])])
+    code = "always @(*) begin\n  y[i] = d;\nend"
+    options = {'headers': ['public.vh'], 'include_dirs': [tmp_path]}
+    issues, report = fragment_issues(code, skeleton, skeleton.blocks[0], **options)
+    assert not issues
+    assert report.structural_status == 'checked'
+    assignment, = report.assignments
+    assert assignment.targets == ['y[i]']
+    assert assignment.reads == ['d', 'i'] and assignment.line == 2 and assignment.operator == '='
+    wrong_owner = skeleton.blocks[0].model_copy(update={'writes': []})
+    broken, _ = fragment_issues(code, skeleton, wrong_owner, **options)
+    assert any('drives another block shared signal: y' in issue.message for issue in broken)
+
+
+def test_stage6_retains_assembly_when_merge_changes_frozen_interface(tmp_path):
+    from zerorepo.rtl_impl.module_planner.schemas.compact import TaskIndex
+
+    class Model(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            payload = json.loads(user_prompt)
+            self.calls.append(payload)
+            assert payload['operation'] == 'integration_once'
+            return {'code': 'module dut(input a, output [1:0] y); assign y = {a, a}; endmodule'}
+
+    model = Model()
+    task, runner = task_and_runner(tmp_path, model)
+    runner.stage6.compact_task = task
+    skeleton = Skeleton(header='module dut(input a, output y);',
+        blocks=[Block(id='drive', kind='combinational', goal='Drive y', reads=['a'], writes=['y'])])
+    invalid = 'assign y = ;'
+    index = TaskIndex(module='dut', block_ids=['drive'])
+    code, issues, _ = runner.stage6.run_module('dut', skeleton, {'drive': {'code': invalid}}, index)
+    assert invalid in code and 'output [1:0]' not in code
+    assert any('RTL compiler rejected assembly' in issue for issue in issues)
+    node = next((tmp_path / 'out/plan/state/execution').glob('*.json'))
+    assert any('Interface changed' in item['message'] for item in json.loads(node.read_text())['issues'])
+    assert len(model.calls) == 1
+
+
 def test_saved_key_store_array_writes_and_case_reads_are_recognized():
     fixture = json.loads((Path(__file__).parent / 'fixtures/module_flow/aes_inv_key_store_write.json').read_text())
     skeleton = Skeleton.model_validate(fixture['skeleton'])
@@ -1069,7 +1294,7 @@ def test_unsupported_structure_retains_candidate_and_resumes_without_paid_correc
     task,runner=task_and_runner(tmp_path,model)
     monkeypatch.setattr(analysis,'analyze_rtl',unavailable)
     with pytest.raises(PlanningEnvironmentError,match='Compiler accepted RTL'):
-        runner.run(task,end_stage='stage6')
+        runner.run(task,end_stage='stage5')
     files=tmp_path/'out/plan/state/execution'
     node=next(json.loads(p.read_text()) for p in files.glob('*.json') if json.loads(p.read_text())['operation']=='fragment_compute')
     assert node['candidate']=={'code':'assign y = ~a;'}
@@ -1082,7 +1307,7 @@ def test_unsupported_structure_retains_candidate_and_resumes_without_paid_correc
     assert sum(p['operation']=='fragment_compute' for p in model.calls)==1+int(corrected)
 
 
-def test_ast_failure_in_assembly_never_spends_merge_call(tmp_path,monkeypatch):
+def test_ast_failure_in_assembly_preserves_rtl_without_spending_merge_call(tmp_path,monkeypatch):
     import zerorepo.rtl_impl.module_planner.utils.contract_analysis as analysis
     original=analysis.analyze_rtl
     def unavailable(code,**kwargs):
@@ -1093,11 +1318,110 @@ def test_ast_failure_in_assembly_never_spends_merge_call(tmp_path,monkeypatch):
     model=FakeModel()
     task,runner=task_and_runner(tmp_path,model)
     monkeypatch.setattr(analysis,'analyze_rtl',unavailable)
-    with pytest.raises(PlanningEnvironmentError):runner.run(task,end_stage='stage6')
+    runner.run(task,end_stage='stage6')
     assert not any(p['operation']=='integration_once' for p in model.calls)
     nodes=[json.loads(p.read_text()) for p in (tmp_path/'out/plan/state/execution').glob('*.json')]
     assert not any(n['operation']=='integration_once' for n in nodes)
     assert (tmp_path/'out/generate/fragments/dut/compute.v').is_file()
+    assert 'assign y = ~a;' in (tmp_path/'out/generate/rtl/dut.v').read_text()
+
+
+@pytest.mark.parametrize('source_error', [False, True])
+def test_partial_handoff_reaches_debug_after_fragment_and_merge_failures(tmp_path, monkeypatch, source_error):
+    from zerorepo.rpg_gen.base.llm_client.errors import LLMRequestTimeoutError
+
+    class Model(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            payload = json.loads(user_prompt)
+            operation = payload['operation']
+            if operation == 'skeleton':
+                return {'declarations': 'wire x;', 'blocks': [
+                    {'id': 'source', 'kind': 'combinational', 'goal': 'Drive x', 'reads': ['a'], 'writes': ['x']},
+                    {'id': 'sink', 'kind': 'combinational', 'goal': 'Drive y', 'reads': ['x'], 'writes': ['y'],
+                     'depends_on': ['source']}]}
+            if operation == 'fragment_source' and source_error:
+                return {'code': 'module fixed(input a); endmodule'}
+            if operation in {'fragment_source', 'integration_once'}:
+                raise LLMRequestTimeoutError('reasoning timeout', timeout_reason='reasoning_timeout', content_chars=0)
+            if operation == 'fragment_sink':
+                assert payload['context']['direct_dependencies']['source']['status'] == 'missing'
+                return {'code': 'assign y = x;'}
+            return super().__call__(system_prompt, user_prompt, images)
+
+    task, runner = task_and_runner(tmp_path, Model())
+    def debug(**kwargs):
+        assert 'Incomplete RTL assembly' in kwargs['spec_text']
+        assert 'source' in json.loads(kwargs['contract_json'])['assembly_handoff']['dut']['missing']
+        code = Path(kwargs['merged_records'][0].merged_file).read_text()
+        assert '// Missing fragment source' in code and 'assign y = x;' in code and 'module fixed' not in code
+        return SystemDebugResult(top_module='dut', status='fail')
+
+    monkeypatch.setattr(runner.system_debug_runner, 'run_system', debug)
+    result = runner.run(task, end_stage='stage6')
+    assert result.system_debug['status'] == 'fail'
+
+
+def test_repo_fragment_reasoning_timeout_advances_to_checked_merge(tmp_path):
+    from zerorepo.rpg_gen.base.llm_client.errors import LLMRequestTimeoutError
+
+    class Model(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            payload = json.loads(user_prompt)
+            operation = payload['operation']
+            if operation == 'three_candidates':
+                return {'candidates': [{'modules': [{'name': 'top', 'goal': goal, 'requirement_refs': ['R1']}]}
+                                      for goal in ('invert', 'negate', 'complement')]}
+            if operation == 'skeleton':
+                return {'header': 'module top(input a, output y);', 'declarations': 'wire x;', 'blocks': [
+                    {'id': 'source', 'kind': 'combinational', 'goal': 'Drive x', 'reads': ['a'], 'writes': ['x']},
+                    {'id': 'sink', 'kind': 'combinational', 'goal': 'Drive y', 'reads': ['x'], 'writes': ['y'],
+                     'depends_on': ['source']}]}
+            if operation == 'fragment_source':
+                self.calls.append(payload)
+                raise LLMRequestTimeoutError('reasoning timeout', timeout_reason='reasoning_timeout', content_chars=0)
+            if operation == 'fragment_sink':
+                return {'code': 'assign y = x;'}
+            if operation == 'integration_once':
+                item = payload['context']['deferred_fragments']['source']
+                assert item['timeout_reason'] == 'reasoning_timeout'
+                return {'fragments': {'source': 'assign x = ~a;'}}
+            return super().__call__(system_prompt, user_prompt, images)
+
+    model = Model()
+    task, runner = task_and_runner(tmp_path, model, flow='repo')
+    runner.llm_client.request_policy = {'stages': {'stage5_codegen': {'retry_reasoning_timeout_once': True}}}
+    runner.run(task, end_stage='stage6', run_system_debug=False)
+    assert sum(p['operation'] == 'fragment_source' for p in model.calls) == 1
+    path = tmp_path / 'out/generate/metadata/handoff/top.json'
+    handoff = json.loads(path.read_text())
+    assert handoff['missing'] == ['source'] and handoff['merge_accepted']
+    code = (tmp_path / 'out/generate/rtl/top.v').read_text()
+    assert 'assign x = ~a;' in code and 'assign y = x;' in code
+
+
+def test_function_return_slice_recovery_keeps_shared_write_checks(tmp_path):
+    skeleton = Skeleton(header='module dut(input wire [31:0] d, output wire [31:0] y);',
+                        declarations='reg [31:0] shared;',
+                        blocks=[Block(id='subword', kind='function', goal='Return the input word')])
+    block = skeleton.blocks[0]
+    code = '''function [31:0] subword;
+  input [31:0] word;
+  begin
+    subword[31:24] = word[31:24];
+    subword[23:16] = word[23:16];
+    subword[15:8] = word[15:8];
+    subword[7:0] = word[7:0];
+  end
+endfunction
+'''
+    issues, report = fragment_issues(code, skeleton, block, evidence_dir=tmp_path)
+    assert not issues and report.structural_status == 'checked'
+    assert [a.targets for a in report.assignments if a.scope == 'function:subword'] == [
+        ['subword[31:24]'], ['subword[23:16]'], ['subword[15:8]'], ['subword[7:0]']]
+    forbidden = code.replace('subword[7:0] = word[7:0];', 'shared = word;')
+    issues, report = fragment_issues(forbidden, skeleton, block, evidence_dir=tmp_path)
+    assert report.syntax_check['status'] == 'pass'
+    assert any('shared signal: shared' in issue.message for issue in issues)
 
 
 def test_compiler_checks_use_headers_and_interface_stubs(tmp_path):

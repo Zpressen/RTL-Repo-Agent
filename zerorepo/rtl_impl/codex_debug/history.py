@@ -49,8 +49,10 @@ class DebugHistory:
         self.archive_root = Path(archive_root) if archive_root is not None else self.workdir / "history"
         self.logger = logger
 
-    def select(self, binding, generated_dir, *, provider_binding=None):
+    def select(self, binding, generated_dir, *, provider_binding=None, require_resume=False):
         if not self.private.exists():
+            if require_resume:
+                raise ValueError("Persisted Codex repair state is missing")
             return None
         reason = "No verifiable debug run binding"
         try:
@@ -94,6 +96,8 @@ class DebugHistory:
             return {"descriptor": descriptor, "runtime": runtime}
         except (OSError, ValueError, KeyError, TypeError) as exc:
             reason = str(exc)
+        if require_resume:
+            raise ValueError(reason)
         self.archive(reason)
         return None
 

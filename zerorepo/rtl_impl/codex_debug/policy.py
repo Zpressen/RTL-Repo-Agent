@@ -8,6 +8,8 @@ import re
 def run_budget(descriptor, persisted=None):
     if descriptor.verification_backend != 'trusted_case':
         return descriptor.max_validation_trials
+    if descriptor.validation_limit_override is not None:
+        return descriptor.validation_limit_override
     saved = (persisted or {}).get('max_validation_trials', descriptor.max_validation_trials)
     return max(1, min(int(saved), 30))
 

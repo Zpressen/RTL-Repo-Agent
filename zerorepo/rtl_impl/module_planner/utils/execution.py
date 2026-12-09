@@ -19,7 +19,7 @@ from .artifact_store import atomic_write_json
 from .local_repair import fingerprint
 
 
-from zerorepo.rtl_impl.planning_version import PLANNING_VERSION
+from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, PLANNING_VERSION
 PLANNING_POLICY_VERSION = PLANNING_VERSION
 CHECKPOINT_VERSION = "planning_node_v2"
 _CURRENT_NODE = ContextVar("planning_execution_node", default=None)
@@ -29,9 +29,29 @@ class PlanningBudgetExceeded(LLMRequestError):
     """A planning operation exhausted its cumulative execution budget."""
 
 
+class FragmentNoProgress(PlanningBudgetExceeded):
+    """The fragment exchange stopped producing new code or evidence."""
+
+
+class FragmentSpecIncomplete(LLMRequestError):
+    """The model identified a concrete missing requirement after local feedback."""
+
+
 def fatal_request_error(error):
     return isinstance(error, PlanningBudgetExceeded) or (
         isinstance(error, LLMRequestError) and error.diagnostics.get("http_status") in {400, 401, 403, 404, 422})
+
+
+class FragmentProgress(BaseModel):
+    lookups: dict[str, dict] = Field(default_factory=dict)
+    lookup_requests: int = 0
+    submit_only: bool = False
+    code_candidates: int = 0
+    compiler_checks: int = 0
+    validated_fingerprint: str = ""
+    reasoning_retry_used: bool = False
+    structure_rewrite_at: int | None = None
+    unconfirmed_candidate: dict = Field(default_factory=dict)
 
 
 class PlanningNodeCheckpoint(BaseModel):
@@ -54,6 +74,8 @@ class PlanningNodeCheckpoint(BaseModel):
     content_rounds: int = 0
     elapsed_seconds: float = 0
     prompt_budget: dict = Field(default_factory=dict)
+    fragment_progress: FragmentProgress = Field(default_factory=FragmentProgress)
+    legacy_checkpoint: str = ""
 
 
 def _value(value):
@@ -85,13 +107,35 @@ class PlanningNode:
         self.state = PlanningNodeCheckpoint(input_fingerprint=key, template_fingerprint=templates,
             scope_fingerprint=fingerprint(executor.scope), stage=stage, module=module, operation=operation)
         self.restored = False
-        if executor.resume and self.path.is_file():
+        old_path = None
+        if executor.resume and executor.upgrade and not self.path.is_file():
+            old_inputs = _value(inputs)
+            if isinstance(old_inputs, dict) and old_inputs.get('version') == PLANNING_POLICY_VERSION:
+                old_inputs['version'] = executor.upgrade['from_version']
+            old_key = fingerprint({"policy": executor.upgrade['from_version'],
+                "templates": executor.upgrade['template_fingerprint'], "inputs": old_inputs,
+                "scope": executor.scope, "model": executor.model, "stage": stage, "module": module, "operation": operation})
+            if old_key in executor.upgrade['nodes']:
+                old_path = self.path.with_name(old_key + '.json')
+            elif any(metadata == [stage, module, operation] for metadata in executor.upgrade['nodes'].values()):
+                raise ValueError(f'Cannot match original checkpoint inputs for {stage}/{module}/{operation}')
+        if executor.resume and (self.path.is_file() or old_path is not None):
             try:
-                saved = json.loads(self.path.read_text(encoding="utf-8"))
+                saved = json.loads((old_path or self.path).read_text(encoding="utf-8"))
                 checksum = saved.pop("checkpoint_fingerprint")
                 if checksum != fingerprint(saved):
                     raise ValueError("Planning checkpoint checksum mismatch")
                 state = PlanningNodeCheckpoint.model_validate(saved)
+                if old_path is not None:
+                    if (state.policy_version, state.input_fingerprint, state.template_fingerprint,
+                            state.scope_fingerprint, state.stage, state.module, state.operation) != (
+                            executor.upgrade['from_version'], old_path.stem, executor.upgrade['template_fingerprint'],
+                            fingerprint(executor.scope), stage, module, operation):
+                        raise ValueError('Original checkpoint identity mismatch')
+                    state.policy_version = PLANNING_POLICY_VERSION
+                    state.input_fingerprint = key
+                    state.template_fingerprint = templates
+                    state.legacy_checkpoint = old_path.stem
                 if state.version != CHECKPOINT_VERSION or state.policy_version != PLANNING_POLICY_VERSION or state.input_fingerprint != key:
                     raise ValueError("Planning checkpoint version/input mismatch")
                 self.state, self.restored = state, True
@@ -156,6 +200,7 @@ class RequestExecutor:
         self.resume, self.scope, self.case_id = False, {}, ""
         self.run_id = uuid4().hex
         self._nodes = {}
+        self.upgrade = None
 
     def begin_run(self, task, *, resume):
         self.resume = resume
@@ -165,6 +210,8 @@ class RequestExecutor:
         task_identity = _value(task)
         if task_identity.get("rtl_flow") == "repo":
             task_identity.pop("rtl_flow")
+        elif task_identity.get("rtl_flow") == "module":
+            task_identity["rtl_flow_version"] = MODULE_FLOW_VERSION
         if task_identity.get("module_task_context") == {}:
             task_identity.pop("module_task_context")
         self.scope = {"task": task_identity, "sources": {
@@ -173,6 +220,10 @@ class RequestExecutor:
         self.scope["images"] = {str(Path(p).resolve()): hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).is_file() else None
                                 for p in task.spec_images}
         self._nodes = {}
+
+    def operation_checkpoint(self, stage, module, operation):
+        return next(node.state for node in self._nodes.values()
+                    if (node.state.stage, node.state.module, node.state.operation) == (stage, module, operation))
 
     @contextmanager
     def node(self, stage, module, operation, inputs):
@@ -203,10 +254,13 @@ class RequestExecutor:
     def summarize(self):
         path = self.root / "plan/state/request_usage.jsonl"
         records = {}
+        allowed_versions = {PLANNING_POLICY_VERSION}
+        if self.upgrade:
+            allowed_versions.add(self.upgrade['from_version'])
         for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
             try:
                 value = json.loads(line)
-                if value.get("policy_version") != PLANNING_POLICY_VERSION:
+                if value.get("policy_version") not in allowed_versions:
                     continue
                 records[(value["request_id"], value["transport_attempt"])] = value
             except (ValueError, KeyError):

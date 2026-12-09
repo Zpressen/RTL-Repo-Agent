@@ -52,6 +52,7 @@ class CodexDebugRunDescriptor(BaseModel):
     initial_wave_path: Path | None = None
     initial_mismatch_count: int = Field(default=0, ge=0)
     max_validation_trials: int = Field(default=30, ge=1)
+    validation_limit_override: int | None = Field(default=None, ge=1)
     validation_trial_offset: int = Field(default=0, ge=0)
     codex_session_id: str = ""
     codex_episode: int = Field(default=1, ge=1)
@@ -89,7 +90,9 @@ class CodexDebugRunDescriptor(BaseModel):
             if self.verification_repository_root and (not _is_under(self.verification_repository_root,job_root) or _is_under(self.verification_repository_root,task_root)):
                 raise ValueError('Repository verifier must remain private inside current job')
             if self.verify_script is not None:raise ValueError('Custom verification cannot select a trusted-case script')
-            if self.max_validation_trials>3 or self.validation_trial_offset>3:raise ValueError('Custom candidate budget is three')
+            if (self.max_validation_trials > 3 or self.validation_trial_offset > 3
+                    or self.validation_limit_override is not None):
+                raise ValueError('Custom candidate budget is three')
         if not _is_under(spec_root, task_root):
             raise ValueError("spec_root must be inside task_root")
         if not _is_under(merged_root, task_root):

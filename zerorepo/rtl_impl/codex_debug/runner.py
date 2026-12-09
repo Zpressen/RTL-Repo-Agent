@@ -10,12 +10,15 @@ import sys
 import threading
 import time
 import tomllib
+from collections.abc import Iterable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from zerorepo.rtl_impl.debug_agent.system_debug_runner import SystemSimReviewer
 from zerorepo.rtl_impl.debug_agent.config import OpenAIConfig
 from zerorepo.rtl_impl.repo_react.schemas import RepoReActResult
+from zerorepo.rtl_impl import reference_isolation
 
 from .schemas import CodexDebugRunDescriptor
 from .policy import run_budget
@@ -39,63 +42,78 @@ TOOL_NAMES = [
 
 
 DEFAULT_PROMPT = """
+Debug the RTL and leave the accepted baseline passing final verification.
 Use prior experience when useful; memory queries and application records are optional.
 Experience cannot change the spec, oracle or verification rules.
-An accepted working version is not a verification PASS.
-Debug the RTL implementation in this task and leave the accepted baseline passing.
-
-Scope and workflow:
-- Work only inside this task directory. Read spec/ and merged/; edit only .v/.sv files under merged/.
-- Use the zerorepo_rtl_debug MCP tools for planning/KG, waveform, causal trace, status, and validation evidence.
-- Choose the KG, VCD, spec, status, and RTL inspection order that best fits your diagnosis.
-- read_module_semantics may provide fragment_coordination with planned responsibilities and
-  producer-consumer edges. Use focus_signals to select affected fragments and their upstream
-  providers. Confirm the cause with verification evidence and preserve unrelated behavior.
-- Trace with an explicit hierarchy_path when a module has multiple instances. Use step for one-hop
-  investigation or cone for bounded upstream exploration; continue using the returned investigation_id.
-- Read get_signal_investigation to recover paths and unresolved frontier. Treat rankings as leads,
-  and use waveform probes to distinguish hypotheses. Read focused spec/skeleton/plan when useful;
-  the original skeleton may be revised and detailed generation contracts are not a prerequisite.
-- After every non-empty native RTL edit call validate_rtl_changes(action="evaluate").
-- Inspect the objective lint/simulation/metric/trace result, then explicitly accept or rollback that candidate.
-- Choose whether to accept, continue editing, or roll back. Mismatch increases, earlier failures,
-  neutral metrics, lint failures and unavailable simulation evidence do not force rollback.
-- In trusted-case debugging, accept chooses the next working baseline, including failed/unavailable
-  candidates. Only the final verifier establishes PASS. At the patch limit, resolve the current
-  candidate with accept or rollback; do not submit further edited candidates.
-- Do not bypass validation with shell lint/simulation commands and do not copy expected/reference values into RTL.
-- Before finishing, get_debug_status must report clean_accepted. A dirty or pending candidate is rolled back.
 """.strip()
 
 
 CONTINUE_PROMPT = """
-The accepted RTL baseline still does not pass objective verification. Continue debugging autonomously
-in the same task and use the available native tools and zerorepo_rtl_debug MCP tools as you judge useful.
-Planning, skeleton and specification context is available on demand through read_module_semantics;
-use trace_signal_cause to follow concrete dependencies and waveform tools to distinguish hypotheses.
-Choose whether to retain or roll back evaluated candidates; metric regressions do not force a decision.
-Keep the workspace clean_accepted whenever you finish a candidate decision.
+Continue from the accepted RTL and the evidence already collected. Use the latest validation
+to choose your next blocker. Resolve any pending candidate before expanding the investigation.
+""".strip()
+
+OUTPUT_LIMIT_CONTINUE = """
+The previous response reached its output token limit. Use any existing concrete diagnostic
+to make progress with the next candidate.
+""".strip()
+
+FOCUSED_REPAIR_WORKFLOW = """
+Work inside this task directory. Read spec/ and merged/ and edit only .v/.sv files under merged/.
+Use the zerorepo_rtl_debug MCP tools for verification and derive the RTL from its specification.
+
+1. Start from one blocker. Reuse the latest concrete diagnostic. If you need a compiler diagnostic,
+   use run_check(mode="lint"). Once compilation succeeds, use the first reproducible simulation
+   mismatch, or run_check(mode="first_divergence") if its signal or timing is unclear.
+2. Read the smallest evidence that answers the next question. Start with the named RTL location
+   and the relevant specification. If you need planning context, call read_module_semantics for one
+   module with one relevant section (spec, skeleton or plan), a signal or block focus, and
+   max_chars around 2500. For wiring, query one instance's connections or one signal's drivers.
+   For a timing question, trace one signal at the failing time, with its hierarchy_path when needed,
+   or probe a narrow VCD window. Expand one scope at a time when a specific question remains.
+3. Repair one cause or a group of related failures in a coherent RTL patch. Include the interface,
+   wiring, and logic changes that need to work together, across modules if needed. Call
+   validate_rtl_changes(action="evaluate") when the patch is complete enough for useful feedback.
+   Handle independent failures in separate candidates. Review the result and explicitly accept or
+   roll back. An accepted intermediate baseline may still fail verification. Final verification
+   determines PASS. At the patch limit, resolve the existing candidate and end the turn without
+   submitting another edit. After the candidate decision, report the result and next blocker briefly
+   so the runner can start the next repair turn. A dirty or pending candidate is rolled back when
+   the turn exits.
+""".strip()
+
+
+def hit_output_limit(lines: Iterable[str]) -> bool:
+    last_turn = {}
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") in {"turn.completed", "turn.failed"}:
+            last_turn = event
+    error = last_turn.get("error")
+    return (last_turn.get("type") == "turn.failed" and isinstance(error, dict)
+            and "reason: max_output_tokens" in str(error.get("message", "")))
+
+
+TASK_SOURCE_POLICY = """
+This is a blind RTL benchmark. Use only the supplied specification, task RTL,
+and approved local verification tools. Do not search the internet, download or
+clone code, or consult any existing implementation. This includes public
+repositories, mirrors, package archives, search APIs, and other agents. Do not
+use curl, wget, git, scripts, or plugins to obtain outside material. Waveforms
+are diagnostic evidence; derive RTL from the specification, not test vectors.
 """.strip()
 
 
 GUIDED_PROMPT = """
 Graph-guided investigation:
-- Start from the current investigation and frontier supplied below; get_debug_status refreshes that summary.
-- Follow trace_signal_cause along concrete instance/data/control dependencies to relevant assignments.
-  Continue the returned investigation_id and inspect get_signal_investigation to recover your path.
-- Use record_debug_hypothesis to state a suspected faulty rule and what observation distinguishes it.
-  Use focused probe_vcd calls to test that hypothesis, optionally passing its IDs and purpose.
-  The default view is a sampled table: read columns before rows. Use read_wave_observation
-  for raw query rows and read_debug_evidence for full summarized verification/KG results.
-  Update the hypothesis with the returned observation_ids; assessments remain your interpretation.
-- Reuse prior observations. If probing stops producing new evidence, trace another frontier or read
-  focused specification/skeleton/plan context. Avoid repeatedly browsing unrelated reference state.
-- Large collections of waveform samples can shift debugging toward fitting particular mismatches.
-  Treat observed numbers as diagnostic samples: identify the faulty dependency, branch or timing rule,
-  then derive corrected behavior from the specification or algorithm.
-- Waveform detail defaults to a compact summary; detail="full" retains access to original values.
-  No trace, hypothesis, planning read, or waveform-call count is a prerequisite for editing/validation.
-- A lower mismatch count is feedback, not independent confirmation of a root cause or specification correctness.
+For a simulation mismatch, use one current frontier node when it bears on the blocker.
+Follow one dependency in trace_signal_cause step mode and keep the investigation_id.
+Use get_signal_investigation for another page only if needed. A focused waveform probe can test
+a concrete hypothesis. Read raw evidence on demand. Prefer the relevant assignment and its
+specification before expanding the trace to a wider cone.
 """.strip()
 
 
@@ -118,12 +136,15 @@ class CodexDebugRunner:
         self.profile = PROFILE if llm_config is not None else profile.strip()
         self.model = model
         self.llm_config = llm_config
-        self.timeout = int(timeout)
+        self.timeout = int(timeout) or None
         self.multi_agent = bool(multi_agent)
         self.logger = logger
 
     def run(self, descriptor: CodexDebugRunDescriptor, *, prompt: str = DEFAULT_PROMPT) -> RepoReActResult:
         descriptor.private_root.mkdir(parents=True, exist_ok=True)
+        isolated = self._local_isolation()
+        if isolated and not self.profile:
+            raise RuntimeError("Isolated Codex debugging requires a managed model profile")
         if descriptor.verification_backend == 'trusted_case':
             state_path = descriptor.private_root / 'session_state.json'
             saved = json.loads(state_path.read_text()) if state_path.is_file() else {}
@@ -160,9 +181,24 @@ class CodexDebugRunner:
                     stream.write(message + "\n")
                 raise RuntimeError(message) from exc
             process_env["CODEX_HOME"] = str(codex_home)
-        deadline = time.monotonic() + self.timeout
+        if isolated:
+            model_config = self._read_toml(codex_home / 'config.toml')
+            provider_name = model_config['model_provider']
+            provider = model_config['model_providers'][provider_name]
+            if provider.get('wire_api') != 'responses' or not provider_name.replace('_', '').replace('-', '').isalnum():
+                raise ValueError('Isolated Codex requires a named Responses provider')
+            provider_key = process_env.get(provider.get('env_key', ''), '')
+            if not provider_key:
+                raise ValueError('Isolated Codex requires a provider credential on the host')
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
         episode = max(0, descriptor.codex_episode - 1) if descriptor.codex_session_id else 0
         session_id = descriptor.codex_session_id
+        output_limit_resume = False
+        if session_id:
+            previous_trace = descriptor.private_root / f"codex_trace_episode_{episode:03d}.jsonl"
+            if previous_trace.is_file():
+                with previous_trace.open(encoding="utf-8", errors="replace") as stream:
+                    output_limit_resume = hit_output_limit(stream)
         exit_code = 0
         timed_out = False
         scope_violation = False
@@ -185,8 +221,8 @@ class CodexDebugRunner:
             previous_budgets = previous_status.get("budgets") or {}
             if int(previous_budgets.get("validation_trials") or 0) >= descriptor.max_validation_trials:
                 break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 timed_out = True
                 break
             episode += 1
@@ -195,57 +231,73 @@ class CodexDebugRunner:
             )
             self._write_descriptor(descriptor_path, episode_descriptor)
             last_message_path = descriptor.private_root / f"codex_last_message_episode_{episode:03d}.txt"
-            guidance = ''
-            if descriptor.verification_backend == 'trusted_case':
-                guidance = '\n\nCurrent task status:\n' + json.dumps({
-                    'top_module': descriptor.top_module, 'phase': previous_status.get('phase'),
-                    'latest': previous_status.get('latest'), 'budgets': previous_status.get('budgets')}, ensure_ascii=False)
-            if descriptor.diagnosis_policy == 'kg_guided':
-                guidance += '\n\n' + GUIDED_PROMPT + '\nCurrent investigation:\n' + json.dumps(
-                    previous_status.get('investigation', {}), ensure_ascii=False)
+            guidance = "\n\n".join((
+                FOCUSED_REPAIR_WORKFLOW, TASK_SOURCE_POLICY, *self._episode_guidance(descriptor, previous_status),
+            ))
             isolated_web_job=os.environ.get('ZEROREPO_WEB_JOB')=='1'
-            if isolated_web_job:
+            if isolated_web_job or isolated:
                 model_output=descriptor.private_root/'model_output'
                 model_output.mkdir(exist_ok=True)
                 last_message_path=model_output/last_message_path.name
             if not session_id:
                 command = self.build_command(
                     episode_descriptor, descriptor_path, last_message_path,
-                    prompt + guidance
+                    prompt + "\n\n" + guidance,
                 )
             else:
+                continuation = CONTINUE_PROMPT
+                if output_limit_resume:
+                    continuation += "\n\n" + OUTPUT_LIMIT_CONTINUE
                 command = self.build_resume_command(
                     episode_descriptor,
                     descriptor_path,
                     last_message_path,
                     session_id,
-                    CONTINUE_PROMPT + guidance,
+                    continuation + "\n\n" + guidance,
                 )
             tee_path = descriptor.private_root / f"codex_trace_episode_{episode:03d}.jsonl"
-            bridge=None
-            try:
+            with ExitStack() as resources:
                 episode_env=process_env
                 if isolated_web_job:
                     from zerorepo.rtl_impl.runtime_integration import workbench_integration
                     integration=workbench_integration()
                     self._write_descriptor(descriptor_path,episode_descriptor)
                     bridge=integration.tool_bridge(descriptor_path,episode_descriptor.run_id)
+                    resources.callback(bridge.close)
                     command,episode_env=integration.model_command(episode_descriptor,command,process_env,bridge)
+                elif isolated:
+                    from .local_bridge import SOCKET_PATH, serve_mcp
+                    from . import provider_bridge
+                    if self.logger is not None:
+                        self.logger.info("[codex_debug] Preparing the host RTL Debug MCP session")
+                    address = resources.enter_context(serve_mcp(
+                        descriptor_path, descriptor.task_root, process_env, timeout=remaining,
+                    ))
+                    last_message_path.touch(exist_ok=True)
+                    config_files = [codex_home / name for name in ("config.toml", f"{self.profile}.config.toml",
+                                                                   "provider_binding.json", "models.json")]
+                    command, episode_env = resources.enter_context(provider_bridge.isolated_codex(
+                        command, provider=provider_name, base_url=provider['base_url'], model=model_config['model'],
+                        api_key=provider_key, offset=3 if session_id else 2, cwd=descriptor.task_root,
+                        env=process_env, read_only=(descriptor.spec_root,),
+                        writable=(descriptor.merged_root, codex_home, last_message_path),
+                        mounts=[(address, SOCKET_PATH), *((p, p) for p in config_files if p.is_file())],
+                    ))
+                    remaining = None if deadline is None else deadline - time.monotonic()
                 exit_code, episode_timed_out, stdout, stderr = self._run_process(
                     command,
                     cwd=descriptor.task_root,
                     tee_path=tee_path,
                     process_env=episode_env,
-                    timeout=max(1.0, remaining),
+                    timeout=None if remaining is None else max(1.0, remaining),
                 )
-            finally:
-                if bridge:bridge.close()
             all_stdout.append(stdout)
             all_stderr.append(stderr)
             timed_out = timed_out or episode_timed_out
             parsed_session_id = self._extract_session_id(stdout)
+            session_mismatch = bool(parsed_session_id and session_id and parsed_session_id != session_id)
             if parsed_session_id:
-                if session_id and parsed_session_id != session_id:
+                if session_mismatch:
                     exit_code = exit_code or 1
                     all_stderr.append(
                         f"Codex resumed an unexpected session {parsed_session_id}; expected {session_id}\n"
@@ -260,7 +312,8 @@ class CodexDebugRunner:
                 launcher_root / "spec",
             )
             scope_violation = bool(scope_violations)
-            if scope_violation or timed_out or exit_code != 0:
+            output_limit_resume = bool(exit_code > 0 and session_id and hit_output_limit(stdout.splitlines()))
+            if scope_violation or timed_out or session_mismatch or (exit_code != 0 and not output_limit_resume):
                 break
 
             accepted_root = descriptor.private_root / "accepted_baseline" / "merged"
@@ -285,6 +338,8 @@ class CodexDebugRunner:
             if not session_id:
                 resume_unavailable = True
                 break
+            if output_limit_resume and self.logger is not None:
+                self.logger.info("[codex_debug] Continuing the same session after the model output limit")
 
         stdout = "".join(all_stdout)
         stderr = "".join(all_stderr)
@@ -371,6 +426,32 @@ class CodexDebugRunner:
         )
 
     @staticmethod
+    def _episode_guidance(descriptor: CodexDebugRunDescriptor, status: dict[str, Any]) -> list[str]:
+        guidance = []
+        if descriptor.verification_backend == "trusted_case":
+            latest = status.get("latest") or {}
+            budgets = status.get("budgets") or {}
+            summary = {
+                "top_module": descriptor.top_module,
+                "phase": status.get("phase"),
+                "latest": {key: latest[key] for key in (
+                    "verification_status", "is_pass", "mismatch_count", "first_fail_time",
+                ) if key in latest},
+                "remaining_validation_trials": budgets.get("remaining_validation_trials"),
+            }
+            guidance.append("Current task status:\n" + json.dumps(summary, ensure_ascii=False))
+        if descriptor.diagnosis_policy == "kg_guided":
+            investigation = status.get("investigation") or {}
+            summary = {key: investigation.get(key) for key in ("investigation_id", "method_status", "stale")}
+            frontier = investigation.get("frontier") or []
+            if frontier and not summary["stale"]:
+                summary["frontier"] = {key: frontier[0].get(key) for key in (
+                    "module", "signal", "hierarchy_path", "time",
+                )}
+            guidance.extend((GUIDED_PROMPT, "Current investigation:\n" + json.dumps(summary, ensure_ascii=False)))
+        return guidance
+
+    @staticmethod
     def _write_descriptor(path: Path, descriptor: CodexDebugRunDescriptor) -> None:
         temporary = path.with_name(f".{path.name}.tmp")
         temporary.write_text(descriptor.model_dump_json(indent=2) + "\n", encoding="utf-8")
@@ -390,13 +471,14 @@ class CodexDebugRunner:
         ]
         if self.profile:
             command.extend(["--profile", self.profile])
+        sandbox_mode = "danger-full-access" if self._local_isolation() else "workspace-write"
         command.extend(
             [
                 "--json",
                 *self._feature_args(),
                 "--skip-git-repo-check",
                 "--sandbox",
-                "workspace-write",
+                sandbox_mode,
                 "--cd",
                 str(descriptor.task_root),
                 "--output-last-message",
@@ -404,7 +486,7 @@ class CodexDebugRunner:
                 "--config",
                 'approval_policy="never"',
                 "--config",
-                'sandbox_mode="workspace-write"',
+                f'sandbox_mode="{sandbox_mode}"',
                 "--config",
                 "tools.web_search=false",
                 *self._mcp_config_args(descriptor, descriptor_path),
@@ -427,6 +509,7 @@ class CodexDebugRunner:
     ) -> list[str]:
         if not session_id:
             raise ValueError("A Codex session id is required for resume")
+        sandbox_mode = "danger-full-access" if self._local_isolation() else "workspace-write"
         command = [
             self.codex_bin,
             "exec",
@@ -439,7 +522,7 @@ class CodexDebugRunner:
             "--config",
             'approval_policy="never"',
             "--config",
-            'sandbox_mode="workspace-write"',
+            f'sandbox_mode="{sandbox_mode}"',
             "--config",
             "tools.web_search=false",
             *self._mcp_config_args(descriptor, descriptor_path),
@@ -459,6 +542,10 @@ class CodexDebugRunner:
         return arguments
 
     @staticmethod
+    def _local_isolation() -> bool:
+        return reference_isolation.enabled() and os.environ.get("ZEROREPO_WEB_JOB") != "1"
+
+    @staticmethod
     def _mcp_config_args(
         descriptor: CodexDebugRunDescriptor, descriptor_path: Path
     ) -> list[str]:
@@ -468,22 +555,30 @@ class CodexDebugRunner:
             "--run-descriptor",
             str(descriptor_path),
         ]
+        if CodexDebugRunner._local_isolation():
+            from .local_bridge import CLIENT, SOCKET_PATH
+
+            server_args = ["-I", "-c", CLIENT, SOCKET_PATH]
+            server_command = "/usr/bin/python3"
+        else:
+            server_command = sys.executable
         if os.environ.get('ZEROREPO_WEB_JOB')=='1':
             server_args=['-m','zerorepo.rtl_impl.codex_debug.mcp_server','--bridge']
         package_root = Path(__file__).resolve().parents[3]
         values = [
-            f"mcp_servers.zerorepo_rtl_debug.command={json.dumps(sys.executable)}",
+            f"mcp_servers.zerorepo_rtl_debug.command={json.dumps(server_command)}",
             f"mcp_servers.zerorepo_rtl_debug.args={json.dumps(server_args)}",
-            f"mcp_servers.zerorepo_rtl_debug.env.PYTHONPATH={json.dumps(str(package_root))}",
-            f"mcp_servers.zerorepo_rtl_debug.env.PATH={json.dumps(os.environ.get('PATH', ''))}",
             "mcp_servers.zerorepo_rtl_debug.required=true",
             f"mcp_servers.zerorepo_rtl_debug.enabled_tools={json.dumps(TOOL_NAMES)}",
             f"mcp_servers.zerorepo_rtl_debug.startup_timeout_sec={descriptor.verifier_timeout + 60}",
             f"mcp_servers.zerorepo_rtl_debug.tool_timeout_sec={descriptor.verifier_timeout + 60}",
         ]
-        for key in ("ZEROREPO_RTL_MODULE_DESCRIPTOR", "TMPDIR"):
-            if os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR") and os.environ.get(key):
-                values.append(f"mcp_servers.zerorepo_rtl_debug.env.{key}={json.dumps(os.environ[key])}")
+        if not CodexDebugRunner._local_isolation():
+            values.extend([f"mcp_servers.zerorepo_rtl_debug.env.PYTHONPATH={json.dumps(str(package_root))}",
+                           f"mcp_servers.zerorepo_rtl_debug.env.PATH={json.dumps(os.environ.get('PATH', ''))}"])
+            for key in ("ZEROREPO_RTL_MODULE_DESCRIPTOR", "TMPDIR"):
+                if os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR") and os.environ.get(key):
+                    values.append(f"mcp_servers.zerorepo_rtl_debug.env.{key}={json.dumps(os.environ[key])}")
         arguments: list[str] = []
         for value in values:
             arguments.extend(["--config", value])
@@ -533,7 +628,7 @@ class CodexDebugRunner:
             catalog = model_catalog(effective)
             if catalog is not None:
                 effective["model_catalog_json"] = str(target_home / "models.json")
-        if os.environ.get('ZEROREPO_WEB_JOB')=='1':
+        if os.environ.get('ZEROREPO_WEB_JOB')=='1' or self._local_isolation():
             # Do not expose unrelated MCP credentials/providers to the model view.
             effective.pop('mcp_servers',None)
             provider=effective.get('model_provider','openai')
@@ -557,7 +652,7 @@ class CodexDebugRunner:
         target_base.write_text(self._serialize_toml(effective), encoding="utf-8")
         target_base.chmod(0o600)
         target_profile = target_home / f"{self.profile}.config.toml"
-        if source_profile is None:
+        if source_profile is None or self._local_isolation():
             target_profile.write_text(self._serialize_toml(effective), encoding="utf-8")
         else:
             shutil.copy2(source_profile, target_profile)

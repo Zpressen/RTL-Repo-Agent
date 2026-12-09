@@ -142,10 +142,15 @@ def instances_for_module(source, module):
     return instances
 
 
-def parse_modules(code):
+def parse_modules(code, *, normalize=False):
     from zerorepo.rtl_impl.debug_agent.trace_slicer import _get_ts_parser
     source = code.encode()
-    tree = _get_ts_parser().parse(source)
+    parser = _get_ts_parser()
+    if normalize:
+        from zerorepo.rtl_impl.module_planner.utils.contract_analysis import parse_contract_ast_view
+        tree, _, _, source = parse_contract_ast_view(parser, source)
+    else:
+        tree = parser.parse(source)
     result = []
     for node in tree.root_node.named_children:
         if node.type != 'module_declaration':
@@ -157,6 +162,14 @@ def parse_modules(code):
         diagnostics = []
         if node.has_error:
             diagnostics.append('ast_incomplete')
+        ports = ports_for_module(source, node)
+        if normalize:
+            boundary_types = {'module_header', 'module_ansi_header', 'module_nonansi_header',
+                              'input_declaration', 'output_declaration', 'inout_declaration'}
+            if (any(part.has_error for part in walk(node) if part.type in boundary_types)
+                    or any(attrs['dir'] == 'unknown' for _, attrs in ports)
+                    or len({name for name, _ in ports}) != len(ports)):
+                diagnostics.append('interface_incomplete')
         if any(n.type == 'loop_statement' for n in walk(node)):
             diagnostics.append('procedural_loop_requires_elaboration')
         if any(n.type == 'variable_decl_assignment' and len(n.named_children) > 1 for n in walk(node)):
@@ -165,7 +178,7 @@ def parse_modules(code):
             diagnostics.append('preprocessor_requires_elaboration')
         result.append({'name': text(source, ident), 'sl': node.start_point[0] + 1,
             'el': node.end_point[0] + 1, 'code': text(source, node),
-            'ports': ports_for_module(source, node), 'instances': instances_for_module(source, node),
+            'ports': ports, 'instances': instances_for_module(source, node),
             'diagnostics': diagnostics})
     return result
 

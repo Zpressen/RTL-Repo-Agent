@@ -425,6 +425,7 @@ FodyWeavers.xsd
 .zerorepo/lib/
 .venv/
 .venv-rtl/
+.hdl-tools/
 venv/
 /env/
 *.egg-info/

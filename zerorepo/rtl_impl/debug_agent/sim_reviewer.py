@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+from pathlib import Path
 from typing import Tuple
 
 from .bash_tools import CommandResult, run_bash_command
@@ -33,6 +34,9 @@ def check_syntax(
 ) -> Tuple[bool, str]:
     from .verification_context import active_syntax_checker
     checker=active_syntax_checker()
+    if checker is None and os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR"):
+        from zerorepo.experiments.module_context import syntax_checker
+        checker = syntax_checker
     if checker is not None:
         return checker(rtl_path,top_module=top_module,include_dirs=include_dirs,support_files=support_files)
     _require_executable("verilator")
@@ -69,6 +73,11 @@ def check_syntax(
     if include_flags:
         include_flags += " "
     cmd = f"verilator --lint-only --sv --timing -Wall -Wno-fatal --assert {include_flags}{top_flag}{srcs}"
+    from zerorepo.rtl_impl import reference_isolation
+    if reference_isolation.enabled():
+        cwd = Path(rtl_dir).resolve()
+        support = [Path(path).resolve() for path in src_files if not Path(path).resolve().is_relative_to(cwd)]
+        cmd = shlex.join(reference_isolation.compiler_command(shlex.split(cmd), cwd=cwd, headers=support))
     is_pass, sim_output = run_bash_command(cmd, timeout=60, cwd=rtl_dir)
     sim_output_obj = CommandResult.model_validate_json(sim_output)
     stdout = sim_output_obj.stdout or ""

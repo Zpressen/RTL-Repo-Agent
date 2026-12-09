@@ -160,7 +160,7 @@ def inspect(task: dict) -> dict:
             "reference_dir": str(Path(task["directory"]) / "verification")}
 
 
-def snapshot(task: dict, public: Path, private: Path) -> dict:
+def snapshot(task: dict, public: Path, private: Path, *, module_planning: bool = False) -> dict:
     public.mkdir(parents=True)
     private.mkdir(parents=True)
     directory, name = Path(task["directory"]), task["name"]
@@ -170,12 +170,14 @@ def snapshot(task: dict, public: Path, private: Path) -> dict:
             raise ValueError(f"Oracle symlink is not allowed: {path}")
         shutil.copy2(path, private / path.name)
     original = Path(task["spec"]).read_text(encoding="utf-8")
+    behavior_end = len(original)
     root = Path(task["dataset_root"])
     source_hashes = {str(Path(task["spec"])): hashlib.sha256(original.encode()).hexdigest()}
     for path in resources(task)[5:]:
         text = path.read_text(encoding="utf-8")
         original += "\n\n" + text
         source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    configuration_end = len(original)
     signatures = {}
     for path in private.iterdir():
         if path.suffix in {".v", ".sv"} and not path.name.endswith(("_ref.sv", "_testbench.sv", "_stimulus_gen.sv", "_top.sv")):
@@ -211,6 +213,13 @@ def snapshot(task: dict, public: Path, private: Path) -> dict:
                 "do not generate or redefine those modules. Preserve the exact target ports and parameters.\n\n"
                 "### Required target interface\n```verilog\n" + target_interface + "```\n\n"
                 "### Fixed dependency interfaces (declarations only)\n```verilog\n" + "\n".join(signatures.values()) + "```\n")
+    if module_planning:
+        public_context["planning_sources"] = {
+            "file": name + ".md",
+            "behavior_end": behavior_end,
+            "configuration_end": configuration_end,
+        }
+        public_context["direct_dependencies"] = list(task.get("dependencies", ()))
     (public / (name + ".md")).write_text(original + boundary, encoding="utf-8")
     atomic_json(public / "task_context.json", public_context)
     (public / "verify_test").mkdir()
@@ -317,16 +326,30 @@ def validate_snapshot(desc: dict):
         raise ValueError("RealBench oracle snapshot changed")
 
 
+def verilator_warning_exit(exit_code: int, stdout: str, stderr: str) -> bool:
+    errors = re.findall(r"^%Error[^\n]*", stdout + "\n" + stderr, re.M)
+    return exit_code > 0 and bool(errors) and all(
+        re.fullmatch(r"%Error: Exiting due to \d+ warning(?:s|\(s\))?\s*", line) for line in errors)
+
+
 def interface_ports(verilator: str, directory: Path, sources: list[str], top: str) -> dict:
     """Compare active-config boundaries, not textual ANSI/non-ANSI spellings."""
     from zerorepo.rtl_impl.rtl_kg.structure import parse_modules
     from zerorepo.rtl_impl.port_contracts import normalize_width
-    proc = subprocess.run([verilator, "-E", "-I.", *sources], cwd=directory, text=True,
-                          capture_output=True, timeout=30)
+    from zerorepo.rtl_impl import reference_isolation
+    command = [verilator, "-E", "-P", "-I.", *sources]
+    launch = reference_isolation.compiler_command if reference_isolation.enabled() else lambda argv, **_: argv
+    started = time.monotonic()
+    proc = subprocess.run(launch(command, cwd=directory), cwd=directory, text=True, capture_output=True, timeout=30)
+    if verilator_warning_exit(proc.returncode, proc.stdout, proc.stderr):
+        # Use the same warning policy as the full build, while keeping source errors fatal.
+        retry = [*command[:3], "-Wno-fatal", *command[3:]]
+        proc = subprocess.run(launch(retry, cwd=directory), cwd=directory, text=True, capture_output=True,
+                              timeout=max(.01, 30 - (time.monotonic() - started)))
     if proc.returncode:
         raise ValueError("Cannot preprocess module interface: " + proc.stderr[-2000:])
-    module = next((m for m in parse_modules(proc.stdout) if m["name"] == top), None)
-    if module is None:
+    module = next((m for m in parse_modules(proc.stdout, normalize=True) if m["name"] == top), None)
+    if module is None or "interface_incomplete" in module["diagnostics"]:
         raise ValueError("Cannot read module interface: " + top)
     def width(value):
         normalized = normalize_width(value)
@@ -356,6 +379,31 @@ def compilation_sources(directory: Path) -> list[str]:
     return [p.relative_to(directory).as_posix() for p in files if p.suffix in {".v", ".sv"} and p.resolve() not in included]
 
 
+RTL_TOKENS = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|`\w+|\$\w+|\b(?:import|export)\b', re.S)
+RTL_EXTERNAL_IO = {"$system", "$fopen", "$readmemh", "$readmemb", "$writememh", "$writememb",
+                   "$dumpfile", "$save", "$restart", "$input", "$log", "$key"}
+
+
+def unsafe_submission(source: str, directory: Path, build: Path, allowed: set[Path]) -> str | None:
+    tokens = RTL_TOKENS.finditer(source)
+    for token in tokens:
+        value = token[0]
+        if value in RTL_EXTERNAL_IO or value in {"`verilator_config", "`line"}:
+            return f"Submitted RTL cannot use {value} in the benchmark verifier"
+        if value in {"import", "export"} and re.match(r'\s*"DPI', source[token.end():]):
+            return "Submitted RTL cannot use foreign code in the benchmark verifier"
+        if value != "`include":
+            continue
+        match = re.match(r'\s*"([A-Za-z0-9_./-]+)"', source[token.end():])
+        if match is None:
+            return "Include must name a submitted file or a fixed macro header using a literal relative path"
+        name = Path(match[1])
+        candidates = {(root / name).resolve() for root in (directory, build)}
+        if name.is_absolute() or not candidates & allowed or any(p.is_file() for p in candidates - allowed):
+            return f"Include must select submitted sources or fixed macro headers: {name}"
+    return None
+
+
 def simulate(desc: dict, generated: Path | None, output: Path, *, lint_top: str | None = None) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     validate_snapshot(desc)
@@ -363,7 +411,10 @@ def simulate(desc: dict, generated: Path | None, output: Path, *, lint_top: str 
     name = desc["top_module"]
     build = output / "build"
     build.mkdir()
+    forbidden = {name + "_testbench.sv", name + "_ref.sv", name + "_stimulus_gen.sv"}
     for source in oracle_files(oracle):
+        if lint_top and source.name in forbidden:
+            continue
         shutil.copy2(source, build / source.name)
     result = {"status": "tool_error", "passed": False, "backend": VERSION, "top_module": name,
               "input_fingerprint": desc["input_fingerprint"], "oracle_fingerprint": desc["oracle_fingerprint"],
@@ -404,20 +455,17 @@ def simulate(desc: dict, generated: Path | None, output: Path, *, lint_top: str 
         allowed_includes.update((build / p.name).resolve() for p in oracle.iterdir() if p.suffix in SOURCE_SUFFIXES
                                 and not MODULE.search(clean_code(p.read_text(errors="replace"))))
         for source in files:
-            for include in re.findall(r'^\s*`include\s+"([^"]+)"', clean_code(source.read_text()), re.M):
-                candidates = [(build / source.relative_to(generated).parent / include).resolve(), (build / include).resolve()]
-                resolved = next((p for p in candidates if p.is_file()), None)
-                if resolved is not None and resolved not in allowed_includes:
-                    result.update(status="fail", failure_kind="submission", message=f"Include must select submitted sources or fixed macro headers: {include}")
-                    return finish(result, output)
+            problem = unsafe_submission(source.read_text(), build / source.relative_to(generated).parent,
+                                        build, allowed_includes)
+            if problem:
+                result.update(status="fail", failure_kind="submission", message=problem)
+                return finish(result, output)
     flags = flags_from_makefile(build / "Makefile")
     top = flags[flags.index("--top") + 1]
     verilator = str(Path(desc["toolchain_bin"]) / "verilator") if desc.get("toolchain_bin") else "verilator"
     srcs = compilation_sources(build)
     if lint_top:
         # Compile/elaborate only candidate + fixed dependencies, never TB/reference logic.
-        forbidden = {name + "_testbench.sv", name + "_ref.sv", name + "_stimulus_gen.sv"}
-        srcs = [s for s in srcs if s not in forbidden]
         flags = ["--lint-only", "--sv", "--timing", "-Wno-fatal", "-I.", "--top-module", lint_top]
     elif generated is not None:
         # The DUT must elaborate without any reference/stimulus/TB modules.
@@ -431,16 +479,22 @@ def simulate(desc: dict, generated: Path | None, output: Path, *, lint_top: str 
                     shutil.copy2(output / "submission_gate" / filename, output / filename)
             return finish(result, output)
     compile_budget = desc.get("compile_timeout", 300)
-    compiled = compile_command([verilator, *flags, *srcs], build, compile_budget, output / "compile.log")
-    errors = re.findall(r"^%Error[^\n]*", compiled["stdout"] + "\n" + compiled["stderr"], re.M)
-    if compiled["exit_code"] and not compiled["timed_out"] and errors and all(
-            re.match(r"%Error: Exiting due to \d+ warning", line) for line in errors):
+    from zerorepo.rtl_impl import reference_isolation
+    compile_args = [verilator, *flags, *srcs]
+    if generated is not None and reference_isolation.enabled():
+        compile_args = reference_isolation.compiler_command(compile_args, cwd=build)
+    compiled = compile_command(compile_args, build, compile_budget, output / "compile.log")
+    if not compiled["timed_out"] and verilator_warning_exit(
+            compiled["exit_code"], compiled["stdout"], compiled["stderr"]):
         # Some newer Verilator releases add warnings absent from the original
         # Makefile. Preserve the native evidence and retry warnings as nonfatal;
         # never suppress a real compile error or alter RTL/TB semantics.
         shutil.copy2(output / "compile.log", output / "compile_native.log")
         shutil.copy2(output / "compile_output.json", output / "compile_native_output.json")
-        compiled = compile_command([verilator, *flags, "-Wno-fatal", *srcs], build,
+        retry_args = [verilator, *flags, "-Wno-fatal", *srcs]
+        if generated is not None and reference_isolation.enabled():
+            retry_args = reference_isolation.compiler_command(retry_args, cwd=build)
+        compiled = compile_command(retry_args, build,
                            max(.01, compile_budget - compiled["duration_seconds"]), output / "compile.log")
         result["warning_policy"] = "nonfatal_after_native_warning_only_exit"
     if compiled["timed_out"]:
@@ -458,17 +512,27 @@ def simulate(desc: dict, generated: Path | None, output: Path, *, lint_top: str 
                 result.update(status="fail", failure_kind="interface", message="Target interface differs from frozen original",
                               expected_ports=expected, actual_ports=actual)
                 return finish(result, output)
-        sim = command([str(build / "obj_dir" / ("V" + top))], build, desc.get("simulation_timeout", 120), output / "sim.log")
+        sim_args = [str(build / "obj_dir" / ("V" + top))]
+        sim_work = build
+        if generated is not None and reference_isolation.enabled():
+            sim_work = output / "sim_runtime"
+            sim_work.mkdir()
+            for source in oracle_files(oracle):
+                if source.suffix in {".mem", ".hex", ".bin", ".csv", ".txt"}:
+                    shutil.copy2(source, sim_work / source.name)
+            sim_args = reference_isolation.compiler_command(sim_args, cwd=sim_work)
+        sim = command(sim_args, sim_work, desc.get("simulation_timeout", 120), output / "sim.log")
         if sim["timed_out"]:
             result.update(failure_kind="simulation_timeout", message="Module simulation timed out")
         else:
             baseline = desc.get("calibration", {})
             result.update(parse_simulation(sim["stdout"] + "\n" + sim["stderr"], sim["exit_code"], baseline.get("samples")))
             result["message"] = sim["stdout"][-20000:] + "\n" + sim["stderr"][-4000:]
-        wave = build / "wave.vcd"
+        wave = sim_work / "wave.vcd"
         if wave.is_file():
             shutil.copy2(wave, output / "wave.vcd")
-    shutil.copy2(build / (name + "_testbench.sv"), output / "tb.sv")
+    if not lint_top:
+        shutil.copy2(build / (name + "_testbench.sv"), output / "tb.sv")
     # Diagnostic RTL contains only the candidate. Never publish the reference implementation.
     if generated is not None:
         (output / "rtl.sv").write_text("\n".join(p.read_text() for p in files if p.suffix in {".v", ".sv"}))
@@ -492,6 +556,41 @@ def finish(result: dict, output: Path) -> dict:
     atomic_json(output / "result.json", result)
     atomic_json(output / "evaluation.json", result)
     return result
+
+
+def public_evaluation(result: dict, output: Path) -> dict:
+    """Return metrics and diagnostics about submitted files from a private build."""
+    from .common import read_json
+
+    public = {key: result[key] for key in (
+        "status", "passed", "failure_kind", "top_module", "mismatches", "samples", "failures",
+        "first_failure_time", "expected_ports", "actual_ports", "candidate_index", "repair_rounds_used",
+    ) if key in result}
+    status = result["status"]
+    kind = result.get("failure_kind")
+    message = result.get("message", "")
+    if kind == "compile":
+        submitted = set(read_json(output / "source_manifest.json", {}).get("generated_files", []))
+        lines = []
+        for line in message.splitlines():
+            match = re.match(r"^%(?:Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):\d+(?::\d+)?:", line)
+            if match and match[1].removeprefix("./") in submitted:
+                lines.append(line)
+        message = "\n".join(lines) or "Compilation failed in the private verification build."
+    elif result.get("samples") is not None:
+        failures = [f"Hint: Output '{f['signal']}' has {f['mismatches']} mismatches. First at time {f['time']}"
+                    for f in result.get("failures", [])]
+        failures.append(f"Hint: Total mismatched samples is {result.get('mismatches')} out of {result['samples']} samples")
+        finished = re.search(r"(?m)^Simulation finished at \d+(?:\.\d+)?\s+[a-z]+\s*$", message)
+        if finished:
+            failures.append(finished[0].strip())
+        message = "\n".join(failures)
+    elif status == "tool_error":
+        message = f"Private verification could not complete ({kind or 'tool_error'}). See the trusted run logs."
+    elif kind not in {"submission", "interface", "repair_budget_exhausted"}:
+        message = f"Verification status: {status} ({kind or 'completed'})."
+    public["message"] = message
+    return public
 
 
 def calibrate(desc: dict, cache: Path) -> dict:
