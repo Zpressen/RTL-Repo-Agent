@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
@@ -26,11 +27,11 @@ import yaml
 from . import adapters
 from .common import (ACTIVE, ROOT, SCRIPT, atomic_json, config_fingerprint, descendants, digest, is_alive,
                      process_identity, protect_config, read_json, redact, slug, terminate_tree, tree_fingerprint)
-from .config import load_config, python_binary
+from .config import load_config, module_config, python_binary
 from .module_attempts import MAX_ATTEMPTS, module_key, module_results, passed_modules
 from .verification import verify
 from zerorepo.rtl_impl.codex_debug.provider_bridge import RelayConfigurationError
-from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, PLANNING_VERSION
+from zerorepo.rtl_impl.planning_version import MODULE_FLOW_VERSION, NATIVE_PLANNING_VERSION, PLANNING_VERSION
 
 CONNECTION_FAILURE_TASK_LIMIT = 2
 CONNECTION_FAILURE_WINDOW_SECONDS = 300
@@ -49,21 +50,36 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
                  ablation: str | None = None) -> tuple[Path, dict]:
     if rtl_flow not in {"repo", "module"}:
         raise ValueError("Unknown RTL flow")
-    if rtl_flow == "module" and any(t.get("benchmark") != "realbench" for t in tasks.values()):
-        raise ValueError("Module flow requires RealBench module tasks")
+    if rtl_flow == "module" and any(t.get("benchmark") not in {"realbench", "chipverilog"} for t in tasks.values()):
+        raise ValueError("Module flow requires RealBench or ChipVerilog module tasks")
     if task_order is not None and (len(task_order) != len(tasks) or set(task_order) != set(tasks)):
         raise ValueError("Sequential task order must contain each selected task exactly once")
     benchmarks = {task.get("benchmark", "rtl_dataset") for task in tasks.values()}
     if len(benchmarks) != 1:
         raise ValueError("A batch must use one benchmark")
     benchmark = next(iter(benchmarks))
-    adaptive_modules = benchmark == 'realbench'
+    adaptive_modules = benchmark in {'realbench', 'chipverilog'}
+    new_module = rtl_flow == "module" and "zerorepo" in agents and debug_replays is None
+    effective = module_config(config) if new_module else config
+    planner = effective.get("rtl_module_planner", {})
+    planner_runtime = planner.get("runtime", "legacy")
+    comparison = ablation == "native-v2"
+    if comparison:
+        if rtl_flow != "repo" or adaptive_modules:
+            raise ValueError("The three-way native comparison requires repository tasks")
+        from .native_comparison import configure, schedule_rows, source_digest
+        configure(config)
+        ablation = None
+    if ablation and planner_runtime == "codex":
+        raise ValueError("Use the legacy planner for the existing repository ablation")
+    native_planner = planner_runtime == "codex" and "zerorepo" in agents
     if round_robin:
         if not adaptive_modules:
-            raise ValueError("Round-robin scheduling requires RealBench module tasks")
+            raise ValueError("Round-robin scheduling requires module tasks")
         task_order = list(tasks) if task_order is None else task_order
-    if adaptive_modules and not 1 <= repeats <= MAX_ATTEMPTS:
-        raise ValueError(f'RealBench modules support 1 to {MAX_ATTEMPTS} attempts per task and agent')
+    if adaptive_modules and not 1 <= repeats <= (3 if benchmark == "chipverilog" else MAX_ATTEMPTS):
+        limit = 3 if benchmark == "chipverilog" else MAX_ATTEMPTS
+        raise ValueError(f'{benchmark} modules support 1 to {limit} attempts per task and agent')
     batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
     batch = output / "_batches" / batch_id
     batch.mkdir(parents=True)
@@ -91,6 +107,9 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
                 preflight["tasks"][name]["errors"].append(f"RealBench snapshot failed: {exc}")
                 snapshot.mkdir(parents=True, exist_ok=True)
                 (snapshot / Path(task["spec"]).name).touch(exist_ok=True)
+        elif benchmark == "chipverilog":
+            from .chipverilog import snapshot as chipverilog_snapshot
+            module_data = chipverilog_snapshot(task, snapshot, config.get("experiments", {}))
         else:
             copy_inputs(Path(task["directory"]), snapshot)
             if ablation:
@@ -99,6 +118,8 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
         desc = {**task, **preflight["tasks"][name], **module_data, "snapshot": str(snapshot),
                 "verifier": str(snapshot / "verify_test" / Path(task["verifier"]).name),
                 "input_fingerprint": tree_fingerprint(snapshot), "toolchain_bin": preflight["toolchain_bin"]}
+        if benchmark == "chipverilog":
+            desc["model"] = config["llm"]["model"]
         if benchmark == "realbench" and not preflight["tasks"][name]["errors"]:
             print(f"[原版校准] {name}", flush=True)
             try:
@@ -112,17 +133,23 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
         atomic_json(descriptor_path, desc)
         descriptors[name] = str(descriptor_path)
     manifest = {"schema_version": 1, "batch_id": batch_id, "created_at": time.time(),
-                "planning_version": PLANNING_VERSION, "rtl_flow": rtl_flow,
+                "planning_version": NATIVE_PLANNING_VERSION if native_planner else PLANNING_VERSION, "rtl_flow": rtl_flow,
                 "rtl_flow_version": MODULE_FLOW_VERSION if rtl_flow == "module" else "repo",
                 "retry_reasoning_timeout_once": config.get("rtl_module_planner", {}).get("request_policy", {})
                     .get("stages", {}).get("stage5_codegen", {}).get("retry_reasoning_timeout_once") is True,
                 "output_root": str(output), "config_source": str(config_path), "config_fingerprint": config_fingerprint(config),
                 "config": str(batch / "config.yaml"), "model": model, "model_directory": slug(model),
                 "concurrency_per_task": concurrency, "poll_interval": interval, "stall_seconds": stall_seconds,
-                "benchmark": benchmark, "task_level": "module" if benchmark == "realbench" else "system",
+                "benchmark": benchmark, "task_level": "module" if benchmark in {"realbench", "chipverilog"} else "system",
                 "task_order": task_order,
-                "max_active_runs": max_active_runs if max_active_runs is not None else (5 if benchmark == "realbench" else None),
+                "max_active_runs": max_active_runs if max_active_runs is not None else (5 if benchmark in {"realbench", "chipverilog"} else None),
                 "timeout_seconds": timeout, "preflight": preflight, "runs": []}
+    if native_planner:
+        manifest["planner_runtime"] = "codex"
+        if new_module and planner["method"] == "adaptive_v2":
+            from .native_comparison import source_digest
+            manifest.update(module_method="adaptive_v2", source_digest=source_digest(),
+                            module_repair_limit=effective["rtl_debug"]["max_trials"])
     if adaptive_modules:
         manifest['module_attempt_limit'] = repeats
     if round_robin:
@@ -130,14 +157,29 @@ def create_batch(config_path: Path, config: dict, tasks: dict, agents: list[str]
     if ablation:
         from .ablation import GROUPS
         manifest.update(ablation=ablation, ablation_groups=list(GROUPS), ablation_attempt_limit=repeats)
+    if comparison:
+        manifest.update(native_comparison="native-v2", source_digest=source_digest())
+        for name, method, repeat in schedule_rows(tasks, repeats):
+            task = tasks[name]
+            record = {"run_id": f"{name}--{method}--{repeat:03d}", "task": name, "agent": "zerorepo",
+                      "native_method": method, "repeat": repeat, "attempts": [], "task_descriptor": descriptors[name],
+                      "spec_name": Path(task["spec"]).name, "verifier_name": Path(task["verifier"]).name}
+            make_attempt(batch, manifest, record, config, preflight)
+            manifest["runs"].append(record)
+        atomic_json(batch / "manifest.json", manifest)
+        return batch, credentials
     # Interleave agents/repeats within each task; the scheduler scans every task
     # rather than letting a full task's semaphore block the rest of the queue.
     for repeat in range(1, repeats + 1):
         for agent in agents:
             for name, task in tasks.items():
-                record = {"run_id": f"{name}--{agent}--{repeat:03d}", "task": name, "agent": agent,
+                method = manifest.get("module_method") if agent == "zerorepo" else None
+                record = {"run_id": f"{name}--{method or agent}--{repeat:03d}", "task": name, "agent": agent,
                           "repeat": repeat, "attempts": [], "task_descriptor": descriptors[name],
-                          "spec_name": Path(task["spec"]).name, "verifier_name": Path(task["verifier"]).name}
+                          "spec_name": f"{name}.md" if benchmark == "chipverilog" else Path(task["spec"]).name,
+                          "verifier_name": Path(task["verifier"]).name}
+                if method:
+                    record["native_method"] = method
                 if ablation:
                     record.update(ablation_group=agent, agent=GROUPS[agent]["agent"])
                 if debug_replays is not None and record["run_id"] not in debug_replays:
@@ -159,7 +201,7 @@ def make_attempt(batch: Path, manifest: dict, record: dict, config: dict, prefli
                  *, resume_from: dict | None = None, config_file: Path | None = None, debug_replay: dict | None = None) -> None:
     attempt = len(record["attempts"]) + 1
     group = record.get("ablation_group")
-    directory = (Path(manifest["output_root"]) / manifest["model_directory"] / (group or record["agent"]) /
+    directory = (Path(manifest["output_root"]) / manifest["model_directory"] / (record.get("native_method") or group or record["agent"]) /
                  manifest["batch_id"] / record["task"] / f"run_{record['repeat']:03d}" / f"attempt_{attempt:03d}")
     directory.mkdir(parents=True, exist_ok=False)
     for name in ("workspace/rtl", "logs", "runtime", "input/rtl_dataset", "verification"):
@@ -198,6 +240,14 @@ def make_attempt(batch: Path, manifest: dict, record: dict, config: dict, prefli
                   "execution_status": "blocked" if errors else "queued", "evaluation_status": "not_run",
                   "reason": "; ".join(errors), "created_at": time.time(), "heartbeat_at": None,
                   "verification_calls": 0, "reported_repair_rounds": None})
+    if record["agent"] == "zerorepo" and manifest.get("planner_runtime") == "codex":
+        state["planner_runtime"] = "codex"
+        if record.get("native_method"):
+            state.update(native_method=record["native_method"], source_digest=manifest["source_digest"])
+            if manifest.get("module_method"):
+                state["max_repair_rounds"] = manifest["module_repair_limit"]
+            else:
+                state["comparison_seconds"] = manifest["timeout_seconds"]
     if group:
         state.update(ablation_group=group, ablation_attempt=record["repeat"],
                      public_input_fingerprint=tree_fingerprint(public))
@@ -209,7 +259,7 @@ def make_attempt(batch: Path, manifest: dict, record: dict, config: dict, prefli
         if tree_fingerprint(seed) != debug_replay["fingerprint"]:
             raise ValueError("Initial debug replay RTL changed during snapshot")
         state["debug_replay"] = {**debug_replay, "frozen_seed": str(seed)}
-    if descriptor.get("task_level") == "module":
+    if descriptor.get("task_level") == "module" and state.get("planner_runtime") != "codex":
         budget_dir = batch / "repair_budgets" / record["run_id"] / f"attempt_{attempt:03d}"
         try:
             attach_module_budget(state, batch)
@@ -282,31 +332,61 @@ def event(batch: Path, kind: str, state: dict | None, message: str) -> None:
     row = {"time": time.time(), "kind": kind, "message": message}
     if state:
         row.update({key: state[key] for key in ("run_id", "model", "task", "agent", "repeat", "attempt")})
+        if state.get("repair_model"):
+            row["repair_model"] = state["repair_model"]
         if state.get("ablation_group"):
             row.update(ablation_group=state["ablation_group"], ablation_attempt=state["ablation_attempt"])
     with (batch / "events.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, ensure_ascii=False) + "\n")
     label = (f"model={state['model']} task={state['task']} agent={state.get('ablation_group', state['agent'])} "
              f"repeat={state['repeat']} attempt={state['attempt']} " if state else "")
+    if state and state.get("repair_model"):
+        label += f"repair_model={state['repair_model']} "
     print(f"[{kind}] {label}{message}", flush=True)
 
 
-def observed_state(state: dict, controller: dict, now: float, interval: float, stall_seconds: float) -> dict:
+def _hidden_scheduler(batch: Path, controller: dict, now: float, interval: float) -> bool:
+    # A monitor may share the results directory but not the scheduler's PID namespace.
+    owner = controller.get("identity") or {}
+    if (controller.get("status") != "running" or not owner.get("start_ticks")
+            or now - (controller.get("heartbeat_at") or 0) > max(15, interval * 3)
+            or process_identity(owner["pid"])["state"] != "missing"):
+        return False
+    try:
+        with (batch / "controller.lock").open("rb") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def observed_state(state: dict, controller: dict, now: float, interval: float, stall_seconds: float,
+                   *, hidden_scheduler=False) -> dict:
     observed = dict(state)
     warnings = []
     if state["execution_status"] in ACTIVE:
         identity = state.get("worker_identity")
         # A starting record without a worker id gets one heartbeat grace period.
         missing = not is_alive(identity) if identity else now - state.get("started_at", now) > max(15, interval * 3)
-        if missing:
+        if (missing and hidden_scheduler and identity and identity.get("start_ticks")
+                and process_identity(identity["pid"])["state"] == "missing"
+                and now - (state.get("heartbeat_at") or 0) <= max(15, interval * 3)):
+            warnings.append("heartbeat_only")
+        elif missing:
             observed.update(execution_status="interrupted", reason="Worker process disappeared; persisted result is incomplete")
         elif now - (state.get("heartbeat_at") or state.get("started_at", now)) > max(15, interval * 3):
             warnings.append("worker_heartbeat_stale")
-        if now - state.get("last_activity_at", state.get("started_at", now)) >= stall_seconds:
+        last_activity = max(state.get("last_activity_at", state.get("started_at", now)),
+                            native_repair_activity(state))
+        observed["last_activity_at"] = last_activity
+        if now - last_activity >= stall_seconds:
             warnings.append("stalled")
     pending = observed["execution_status"] in ACTIVE | {"queued"}
     if pending and controller and controller.get("status") != "paused":
-        if not is_alive(controller.get("identity")):
+        if not hidden_scheduler and not is_alive(controller.get("identity")):
             warnings.append("controller_lost")
         elif now - controller.get("heartbeat_at", now) > max(15, interval * 3):
             warnings.append("controller_heartbeat_stale")
@@ -319,6 +399,7 @@ def batch_states(batch: Path) -> tuple[dict, list[dict]]:
     if not manifest:
         raise ValueError(f"Not an experiment batch: {batch}")
     controller = read_json(batch / "controller.json", {})
+    hidden = _hidden_scheduler(batch, controller, time.time(), manifest["poll_interval"])
     states = []
     for record in manifest["runs"]:
         path = Path(record["directory"]) / "experiment.json"
@@ -328,7 +409,8 @@ def batch_states(batch: Path) -> tuple[dict, list[dict]]:
                      "execution_status": "error", "evaluation_status": "not_run", "reason": "Missing experiment.json"}
         state.setdefault("rtl_flow", manifest.get("rtl_flow", "repo") if record["agent"] == "zerorepo" else "native")
         state.setdefault("rtl_flow_version", manifest.get("rtl_flow_version", "repo") if record["agent"] == "zerorepo" else "native")
-        states.append(observed_state(state, controller, time.time(), manifest["poll_interval"], manifest["stall_seconds"]))
+        states.append(observed_state(state, controller, time.time(), manifest["poll_interval"], manifest["stall_seconds"],
+                                     hidden_scheduler=hidden))
     return manifest, states
 
 
@@ -352,8 +434,12 @@ def write_summary(batch: Path) -> list[dict]:
         from .ablation import results
         summary.update(ablation=manifest["ablation"], ablation_groups=manifest["ablation_groups"],
                        ablation_attempt_limit=manifest["ablation_attempt_limit"], ablation_results=results(states))
+    if manifest.get("module_method"):
+        summary.update(module_method=manifest["module_method"], source_digest=manifest["source_digest"])
+    if manifest.get("native_comparison"):
+        summary.update(native_comparison=manifest["native_comparison"], source_digest=manifest["source_digest"])
     atomic_json(batch / "summary.json", summary)
-    fields = ["run_id", "model", "agent", "task", "benchmark", "task_level", "planning_version", "rtl_flow", "rtl_flow_version", "family", "repeat", "attempt", "execution_status", "initial_evaluation_status", "evaluation_status",
+    fields = ["run_id", "model", "agent", "task", "benchmark", "task_level", "planning_version", "rtl_flow", "rtl_flow_version", "family", "repeat", "attempt", "execution_status", "candidate_status", "handoff_status", "failure_phase", "initial_evaluation_status", "evaluation_status",
               "stop_reason", "max_repair_rounds", "repair_rounds_used", "candidate_submissions", "repair_budget_exhausted",
               "duration_seconds", "exit_code", "reason", "verification_calls", "reported_repair_rounds",
               "planning_api_attempts", "planning_repair_requests", "generation_api_attempts", "fragment_repair_requests",
@@ -361,14 +447,20 @@ def write_summary(batch: Path) -> list[dict]:
               "fragment_compiler_checks", "fragment_reasoning_retries", "origin_planning_version",
               "first_assembly_compile_status", "first_assembly_missing_fragments", "initial_failure_kind",
               "initial_simulation_samples", "initial_simulation_mismatches", "directory"]
+    if any(state.get("repair_model") for state in states):
+        fields.append("repair_model")
     if manifest.get("ablation"):
-        fields.extend(("ablation_group", "ablation_attempt", "ablation_result", "ablation_phase", "failure_phase",
-                       "artifact_source_run_id", "artifact_source_attempt", "plan_fingerprint", "initial_rtl_fingerprint",
-                       "initial_evaluation_file", "initial_evaluation_fingerprint", "final_rtl_fingerprint",
-                       "initial_contract_status", "deferred_fragment_count", "assembly_handoff_fingerprint",
-                       "repair_backend", "repair_budget_unit", "repair_budget_limit", "repair_budget_used"))
+        fields.extend(field for field in (
+            "ablation_group", "ablation_attempt", "ablation_result", "ablation_phase", "failure_phase",
+            "artifact_source_run_id", "artifact_source_attempt", "plan_fingerprint", "initial_rtl_fingerprint",
+            "initial_evaluation_file", "initial_evaluation_fingerprint", "final_rtl_fingerprint",
+            "initial_contract_status", "deferred_fragment_count", "assembly_handoff_fingerprint",
+            "repair_backend", "repair_budget_unit", "repair_budget_limit", "repair_budget_used"
+        ) if field not in fields)
         outcomes = {(row["task"], row["group"]): row["status"] for row in summary["ablation_results"]}
         states = [{**state, "ablation_result": outcomes.get((state["task"], state.get("ablation_group")))} for state in states]
+    if manifest.get("native_comparison") or manifest.get("module_method"):
+        fields.extend(("native_method", "source_digest", "benchmark_status", "native_metrics", "held_out_status"))
     stream = io.StringIO(newline="")
     writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
@@ -389,6 +481,25 @@ def skip_passed_module_attempts(batch: Path, states: Collection[dict]) -> None:
             state.update(execution_status='skipped', stop_reason='module_passed', reason=reason, ended_at=time.time())
             atomic_json(Path(state['directory']) / 'experiment.json', state)
             event(batch, '跳过后续尝试', state, reason)
+
+
+def skip_deterministic_module_attempts(batch: Path, states: Collection[dict]) -> None:
+    """Stop repeated module attempts after a frozen public-contract failure."""
+    blocked: dict[tuple[str, str], str] = {}
+    for state in states:
+        if state.get("candidate_status") == "contract_incomplete" and state.get("execution_status") not in ACTIVE:
+            blocked.setdefault(module_key(state), state.get("run_id", ""))
+    for state in states:
+        if module_key(state) not in blocked or state["execution_status"] not in {"queued", "cancelled", "blocked"}:
+            continue
+        if state.get("started_at"):
+            continue
+        winner = blocked[module_key(state)]
+        reason = f"Deterministic public-contract failure already recorded in {winner}"
+        state.update(execution_status="skipped", stop_reason="deterministic_contract_failure",
+                     reason=reason, ended_at=time.time(), candidate_status="contract_incomplete")
+        atomic_json(Path(state["directory"]) / "experiment.json", state)
+        event(batch, "跳过确定性失败重试", state, reason)
 
 
 class AdoptedWorker:
@@ -492,8 +603,9 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
                             elif len(recent) >= CONNECTION_FAILURE_TASK_LIMIT and not pause_reason:
                                 pause_reason = f"Repeated Codex model connection failure ({failure['kind']}): {', '.join(recent)}"
                         del active[run_id]
-                    elif time.time() - state.get("last_activity_at", state.get("started_at", time.time())) >= manifest["stall_seconds"]:
-                        key = (run_id, state.get("last_activity_at"))
+                    elif time.time() - (last_activity := max(state.get("last_activity_at", state.get("started_at", time.time())),
+                                                           native_repair_activity(state))) >= manifest["stall_seconds"]:
+                        key = (run_id, last_activity)
                         if key not in warned:
                             event(batch, "疑似停滞", state, f"No activity; worker still monitored. logs={path.parent / 'logs'}")
                             warned.add(key)
@@ -502,6 +614,7 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
                               for row in state_records}
                 if attempt_limit:
                     skip_passed_module_attempts(batch, run_states.values())
+                    skip_deterministic_module_attempts(batch, run_states.values())
                 if manifest.get("ablation"):
                     from .ablation import eligible_runs
                     runnable = eligible_runs(manifest, run_states, run_ids=run_ids, parallel_groups=parallel_ablation)
@@ -626,6 +739,19 @@ def schedule(batch: Path, credentials: dict, *, lock_held: bool = False, run_ids
         return 0 if all(s["execution_status"] == "completed" and s["evaluation_status"] == "pass" for s in states) else 1
 
 
+def native_repair_activity(state: dict) -> float:
+    if state.get("planner_runtime") != "codex" or state.get("phase") != "repair":
+        return 0.0
+    private = Path(state["directory"]) / "workspace/debug/system" / state["task"] / "state/codex_private"
+    latest = 0.0
+    for item in (*private.glob("codex_trace_episode_*.jsonl"), private / "session_state.json"):
+        try:
+            latest = max(latest, item.stat().st_mtime)
+        except FileNotFoundError:
+            pass
+    return latest
+
+
 def _activity(directory: Path, *, include_logs: bool = True) -> float:
     paths = [directory / "process.md"]
     if include_logs:
@@ -711,7 +837,8 @@ def run_process(command: list[str], *, state: dict, path: Path, environment: dic
                 known[(child["pid"], child.get("start_ticks"))] = child
             progress, failure = model_connection.snapshot() if model_connection is not None else (stream_activity[0], None)
             state.update(heartbeat_at=time.time(), last_activity_at=max(
-                state.get("last_activity_at", 0), _activity(directory, include_logs=model_connection is None), progress),
+                state.get("last_activity_at", 0), _activity(directory, include_logs=model_connection is None),
+                native_repair_activity(state), progress),
                          descendants=list(known.values()))
             if budget_dir:
                 from .repair_budget import summary as budget_summary, stop_required
@@ -841,7 +968,8 @@ def elapsed_seconds(state: dict) -> float:
 def attempt_timeout(manifest: dict, state: dict) -> float | None:
     if manifest.get("ours_timeout_disabled") and state.get("ablation_group") == "ours_full":
         return None
-    return manifest["timeout_seconds"]
+    timeout = manifest["timeout_seconds"]
+    return None if timeout is None else timeout + state.get("repair_extension_seconds", 0)
 
 
 def failure_diagnostic(directory: Path, secrets: list[str], log_offsets: dict[str, int] | None = None) -> str:
@@ -867,6 +995,25 @@ def failure_diagnostic(directory: Path, secrets: list[str], log_offsets: dict[st
     return ""
 
 
+def _rtl_declares_top(directory: Path, top_module: str) -> bool:
+    """Check generated RTL independently of the planner handoff status."""
+    if not directory.is_dir():
+        return False
+    pattern = re.compile(rf"(?m)^\s*module\s+{re.escape(str(top_module or ''))}\b") if top_module else None
+    for path in directory.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in {".v", ".sv"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if pattern and pattern.search(text):
+            return True
+        if not pattern and re.search(r"(?m)^\s*module\s+[A-Za-z_][A-Za-z0-9_$]*\b", text):
+            return True
+    return False
+
+
 def worker(path: Path) -> int:
     state = read_json(path)
     directory = Path(state["directory"])
@@ -888,13 +1035,37 @@ def worker(path: Path) -> int:
             if tree_fingerprint(public) != state["public_input_fingerprint"]:
                 raise ValueError("Frozen ablation task inputs changed")
             set_repair_budget(state, config)
-        if state.get("task_level") == "module" and not state.get("repair_budget_dir"):
+        native_planner = state.get("planner_runtime") == "codex"
+        native_module = native_planner and state.get("task_level") == "module" and state.get("benchmark") == "realbench"
+        native_system_repair = (native_planner and state.get("rtl_flow") == "repo"
+                                and state.get("benchmark") == "rtl_dataset"
+                                and config.get("rtl_debug", {}).get("enabled") is True)
+        repair_assembled_rtl = native_module or native_system_repair
+        if native_module:
+            from .repair_budget import MODULE_REPAIR_LIMIT
+            state["max_repair_rounds"] = (state.get("native_repair_limit_override") or manifest.get("module_repair_limit")
+                                          or max(1, min(MODULE_REPAIR_LIMIT, int(
+                                              config.get("rtl_debug", {}).get("max_trials", MODULE_REPAIR_LIMIT)))))
+        elif native_system_repair:
+            state["max_repair_rounds"] = (state.get("native_repair_limit_override") or
+                                          max(1, min(30, int(config.get("rtl_debug", {}).get("max_trials", 30)))))
+        if repair_assembled_rtl:
+            descriptor = read_json(Path(state.get("final_task_descriptor", state["task_descriptor"])))
+            native_descriptor = directory / "runtime/native_system_verifier.json"
+            atomic_json(native_descriptor, {**descriptor, "independent_probes": bool(state.get("native_method")), "native_assembly_handoff": str(
+                directory / "workspace/generate/metadata/assembly_handoff.json")})
+            state.update(task_descriptor=str(native_descriptor), final_task_descriptor=str(native_descriptor))
+        if state.get("task_level") == "module" and not state.get("repair_budget_dir") and not native_planner:
             attach_module_budget(state, Path(state["config"]).parent)
             atomic_json(path, state)
         elif state.get("ablation_group") == "codex_full" and not state.get("repair_budget_dir"):
             attach_repo_codex_budget(state, Path(state["config"]).parent)
             atomic_json(path, state)
         resume_final = state.get("resume_phase") == "final_verification"
+        if state.get("repair_model"):
+            if not (resume_final and native_system_repair):
+                raise ValueError("Repair model override cannot be used for generation")
+            config["llm"]["model"] = state["repair_model"]
         upgrade_source = Path(state["upgrade_source_rtl"]) if state.get("upgrade_source_rtl") else None
         if upgrade_source and (resume_final or not state.get("upgrade_rtl_installed")):
             if tree_fingerprint(upgrade_source) != state["upgrade_source_rtl_fingerprint"]:
@@ -925,6 +1096,18 @@ def worker(path: Path) -> int:
             return 130
         budget = attempt_timeout(manifest, state)
         remaining = None if budget is None else max(0, budget - elapsed_seconds(state))
+        if native_planner and remaining is not None:
+            reserve = min(240, remaining / 4) if native_module else 240
+            launch["env"]["ZEROREPO_RTL_WORKFLOW_DEADLINE"] = str(time.time() + remaining - (reserve if state.get("native_method") else 0))
+        if repair_assembled_rtl:
+            from zerorepo.rtl_impl.codex_debug.provider_bridge import RECOVERY_ENV
+            launch["env"][RECOVERY_ENV] = str(Path(state["config"]).parent / "model_recovery")
+        if native_planner and state.get("native_recovery"):
+            launch["env"]["ZEROREPO_RTL_NATIVE_RECOVERY"] = "1"
+        if native_planner and state.get("stage5_single_recovery"):
+            launch["env"]["ZEROREPO_RTL_STAGE5_SINGLE_RECOVERY"] = "1"
+        if native_system_repair:
+            launch["env"]["ZEROREPO_RTL_REPO_REPAIR"] = "1"
         if remaining == 0:
             state.update(execution_status="timed_out", reason="Time limit reached before agent launch")
             return 1
@@ -960,9 +1143,9 @@ def worker(path: Path) -> int:
             verification_service = None
             if not reason and stop_required(Path(state["repair_budget_dir"])):
                 reason = "repair_budget_exhausted"
-        if stop.is_set() and not reason:
+        if (stop.is_set() or (native_planner and code == 130)) and not reason:
             reason = "interrupted"
-        if not resume_final and (state.get("task_level") == "module" or state.get("planning_version") == PLANNING_VERSION):
+        if not resume_final and (native_planner or state.get("task_level") == "module" or state.get("planning_version") == PLANNING_VERSION):
             infrastructure = (read_json(directory / "workspace/plan/state/module_environment_error.json", {}) or
                               read_json(directory / "verification/requests/environment_error.json", {}))
             if infrastructure:
@@ -970,7 +1153,7 @@ def worker(path: Path) -> int:
                 state["verification_environment_error"] = infrastructure
         state.update(exit_code=code)
         native_result(state, secrets)
-        if state["agent"] == "zerorepo" and not state.get("ablation_group"):
+        if state["agent"] == "zerorepo" and not state.get("ablation_group") and not native_planner:
             generated = directory / "workspace/generate/rtl"
             if generated.is_dir():
                 shutil.copytree(generated, directory / "workspace/rtl", dirs_exist_ok=True)
@@ -1018,21 +1201,96 @@ def worker(path: Path) -> int:
             state.update(execution_status="error", evaluation_status="fail", failure_phase="generation",
                          reason="RTL output directory must be part of this attempt")
             return 1
-        has_rtl = any(p.is_file() for suffix in ("*.v", "*.sv") for p in rtl_dir.rglob(suffix))
+        official_verification_allowed = True
+        candidate_rtl_dir = directory / "workspace/generate/rtl"
+        if native_planner:
+            from zerorepo.rtl_impl.module_planner.workflow import ready_snapshot
+            ready_rtl_dir = ready_snapshot(directory / "workspace", allow_degraded=repair_assembled_rtl)
+            if state.get("benchmark") == "chipverilog":
+                rtl_dir = ready_rtl_dir or candidate_rtl_dir
+                has_candidate = _rtl_declares_top(candidate_rtl_dir, state.get("top_module", ""))
+                has_rtl = ready_rtl_dir is not None or has_candidate
+                if ready_rtl_dir is None and has_candidate:
+                    handoff = read_json(directory / "workspace/generate/metadata/assembly_handoff.json", {})
+                    candidate_reason = (
+                        "Generated RTL exists, but assembly handoff is "
+                        f"{handoff.get('status', 'unavailable')}. Official verification will use the generated RTL."
+                    )
+                    prior_reason = str(state.get("reason", "")).strip()
+                    if prior_reason and prior_reason not in {candidate_reason, ""}:
+                        candidate_reason = prior_reason + "; " + candidate_reason
+                    state.update(
+                        candidate_status="generated_degraded",
+                        candidate_rtl_directory=str(candidate_rtl_dir),
+                        handoff_status=handoff.get("status", "unknown"),
+                        failure_phase="assembly",
+                        reason=candidate_reason,
+                    )
+                    # A degraded handoff is a generation diagnostic, not a
+                    # reason to suppress the independent ChipVerilog oracle.
+                    # The candidate directory is still a valid source of RTL
+                    # for the official compile, simulation, or equivalence
+                    # check, which determines the actual evaluation status.
+                    rtl_dir = candidate_rtl_dir
+            else:
+                rtl_dir = ready_rtl_dir
+                has_rtl = rtl_dir is not None
+        else:
+            has_rtl = any(p.is_file() for suffix in ("*.v", "*.sv") for p in rtl_dir.rglob(suffix))
         if not has_rtl:
             if not state.get("model_connection_failure") and not state.get("failure_phase"):
-                state["failure_phase"] = "startup" if code != 0 else "generation"
-            if state["execution_status"] == "completed":
+                if native_planner:
+                    metadata = directory / "workspace/generate/metadata"
+                    handoff = read_json(metadata / "assembly_handoff.json", {})
+                    if (metadata / "assembly_report.json").is_file():
+                        state["failure_phase"] = "assembly"
+                    elif handoff.get("plan_revision"):
+                        state["failure_phase"] = "generation"
+                    else:
+                        state["failure_phase"] = "planning"
+                else:
+                    state["failure_phase"] = "startup" if code != 0 else "generation"
+            if state.get("benchmark") == "chipverilog":
+                context = read_json(directory / "input/rtl_dataset" / state["task"] / "task_context.json", {})
+                gaps = (context.get("public_contract") or {}).get("contract_gaps", [])
+                if gaps:
+                    state.update(candidate_status="contract_incomplete", failure_phase="preflight",
+                                 evaluation_status="contract_incomplete",
+                                 reason="ChipVerilog public contract incomplete: " + "; ".join(gaps))
+            if state["execution_status"] == "completed" and not state.get("candidate_status"):
                 state.update(execution_status="error", reason="Agent exited without producing RTL; verification was not run")
                 if state.get("ablation_group"):
                     state["evaluation_status"] = "fail"
-        if (not reason or budget_stop) and not stop.is_set() and has_rtl and not (
+        if (not reason or budget_stop) and official_verification_allowed and not stop.is_set() and has_rtl and not (
                 state.get("ablation_design_failure") or state.get("ablation_tool_error")):
+            if repair_assembled_rtl:
+                from .native_module_repair import prepare_final_source
+
+                if not state.get("top_module"):
+                    handoff = read_json(directory / "workspace/generate/metadata/assembly_handoff.json")
+                    state["top_module"] = handoff["module_order"][-1]
+
+                def execute_native_step(command, environment, prefix, timeout):
+                    if state.get("native_method") and timeout is not None and prefix == "native_repair_":
+                        timeout = max(0, timeout - (min(150, timeout / 2) if native_module else 150))
+                        if not timeout:
+                            return 1, "timed_out"
+                    return run_process(command, state=state, path=path, environment=environment,
+                                       stdin=None, stop=stop, timeout=timeout, prefix=prefix, secrets=secrets)
+
+                execution_status = state["execution_status"]
+                rtl_dir = prepare_final_source(
+                    rtl_dir, state, path, SCRIPT, launch["env"], execute_native_step,
+                    lambda: None if budget is None else max(0, budget - elapsed_seconds(state)),
+                )
+                if rtl_dir is None:
+                    return 1
+                state["execution_status"] = execution_status
             state["phase"] = "final_verification"
             final = directory / "verification/final"
             frozen_ablation = directory / "artifacts/final_rtl"
             final_source = frozen_ablation if state.get("ablation_group") and frozen_ablation.is_dir() else rtl_dir
-            if resume_final:
+            if resume_final and not native_planner:
                 previous_final = Path(state.get("final_verification_directory", str(final))) / "rtl"
                 if previous_final.is_dir():
                     final_source = previous_final
@@ -1042,6 +1300,18 @@ def worker(path: Path) -> int:
             if final.exists():
                 final = Path(tempfile.mkdtemp(prefix="final-resume-", dir=directory / "verification"))
             state["final_verification_directory"] = str(final)
+            if native_planner and state.get("benchmark") != "chipverilog":
+                from .verification import check_system_submission
+                handoff = read_json(directory / "workspace/generate/metadata/assembly_handoff.json")
+                descriptor = read_json(Path(state.get("final_task_descriptor", state["task_descriptor"])))
+                fixed_headers = descriptor.get("fixed_headers", {})
+                if not isinstance(fixed_headers, dict):
+                    frozen = read_json(Path(descriptor["snapshot"]) / "task_context.json", {})
+                    fixed_headers = frozen.get("header_fingerprints", {})
+                problem, _ = check_system_submission(final_source, fixed_headers)
+                if problem:
+                    state.update(execution_status="error", evaluation_status="fail", failure_phase="submission", reason=problem)
+                    return 1
             copy_inputs(final_source, final / "rtl")
             output = final / "result"
             output.mkdir()
@@ -1055,6 +1325,38 @@ def worker(path: Path) -> int:
                 str(final / "rtl"), str(output)], state=state, path=path, environment=launch["env"], stdin=None,
                 stop=stop, timeout=remaining, prefix="verification_", secrets=secrets)
             evaluation = read_json(output / "evaluation.json", {})
+            if native_planner and state.get("benchmark") != "chipverilog" and evaluation:
+                handoff = read_json(directory / "workspace/generate/metadata/assembly_handoff.json")
+                original = not repair_assembled_rtl or tree_fingerprint(final / "rtl") == state["initial_rtl_fingerprint"]
+                if handoff["status"] == "degraded":
+                    evaluation.update(initial_snapshot_fingerprint=handoff["snapshot_fingerprint"],
+                                      initial_assembly_status="degraded", initial_unresolved=handoff["unresolved"])
+                    if original and evaluation.get("status") == "pass":
+                        evaluation.update(status="fail", passed=False, benchmark_status="pass",
+                                          failure_kind="unresolved_generation",
+                                          message="The unchanged provisional candidate still has unresolved assembly items.")
+                elif original:
+                    from .verification import attach_workflow_evidence
+                    evaluation = attach_workflow_evidence(evaluation, handoff, read_json(output / "obligation_results.json", {}))
+                else:
+                    evaluation["initial_snapshot_fingerprint"] = handoff["snapshot_fingerprint"]
+                if state.get("native_method") and native_module:
+                    state.update(benchmark_status=evaluation.get("benchmark_status", evaluation.get("status")),
+                                 final_rtl_fingerprint=tree_fingerprint(final / "rtl"))
+                elif state.get("native_method"):
+                    from .native_probes import evaluate
+                    held_out = evaluate(state["task"], final / "rtl", output, state["toolchain_bin"], evaluation)
+                    state.update(benchmark_status=evaluation.get("benchmark_status", evaluation.get("status")),
+                                 held_out_status=held_out.get("status", "not_run"),
+                                 final_rtl_fingerprint=tree_fingerprint(final / "rtl"))
+                if evaluation.get("failure_kind") == "obligation_pending":
+                    evaluation.update(status="verification_pending", passed=False)
+                if evaluation.get("status") == "verification_pending" or (
+                        state.get("native_method") and evaluation.get("status") == "fail"):
+                    state["reason"] = evaluation.get("message", "")[:1500]
+                atomic_json(output / "evaluation.json", evaluation)
+                if not repair_assembled_rtl:
+                    state["initial_evaluation_status"] = evaluation.get("status")
             state.update(execution_status=verification_reason or execution_status,
                          evaluation_status=evaluation.get("status", "tool_error"),
                          evaluation_file=str(output / "evaluation.json"))
@@ -1063,7 +1365,7 @@ def worker(path: Path) -> int:
                 if evaluation.get("status") != "pass":
                     state["failure_phase"] = "final_verification"
                     state["reason"] = evaluation.get("message", state.get("reason", ""))
-            if state.get("task_level") == "module" and evaluation.get("status") == "tool_error":
+            if (native_planner or state.get("task_level") == "module") and evaluation.get("status") == "tool_error":
                 state.update(execution_status="interrupted", reason="Final verification environment error: " + evaluation.get("message", ""))
             if verification_reason:
                 state["reason"] = "Final verification " + verification_reason
@@ -1081,7 +1383,7 @@ def worker(path: Path) -> int:
         if history.is_file():
             calls = history.read_text().splitlines()
             state["verification_calls"] = len(calls)
-            if calls and state.get("ablation_group") in {None, "codex_full"}:
+            if calls and not native_module and not state.get("native_method") and state.get("ablation_group") in {None, "codex_full"}:
                 state["initial_evaluation_status"] = json.loads(calls[0]).get("status")
                 if state.get("task_level") == "module":
                     initial = [json.loads(line) for line in calls if json.loads(line).get("candidate_index") == 0]
@@ -1108,6 +1410,14 @@ def worker(path: Path) -> int:
         if verification_service:
             verification_service.close()
         state.update(ended_at=time.time(), heartbeat_at=time.time())
+        if state.get("native_method"):
+            from .native_comparison import metrics
+            try:
+                state["native_metrics"] = metrics(directory)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                state["native_metrics"] = {"error": type(exc).__name__}
+            if state.get("evaluation_status") == "not_run" and state.get("execution_status") in {"error","timed_out"}:
+                state["evaluation_status"] = "generation_incomplete"
         if state.get("ablation_group"):
             from .ablation import finalize_state
             finalize_state(state)

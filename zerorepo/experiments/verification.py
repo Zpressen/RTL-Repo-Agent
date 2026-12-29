@@ -12,6 +12,8 @@ import tempfile
 import traceback
 import types
 
+from zerorepo.rtl_impl.simulation_metrics import metric_hints, simulation_metrics
+
 from .common import atomic_json, digest, read_json, tree_fingerprint
 
 
@@ -33,6 +35,9 @@ def load_verifier(path: Path):
 
 def inspect_task(task: dict, settings: dict) -> dict:
     """Read-only preflight. Capture external oracle paths before relocating input."""
+    if task.get("benchmark") == "chipverilog":
+        from .chipverilog import inspect
+        return inspect(task, settings)
     if task.get("benchmark") == "realbench":
         from .realbench import inspect, validate_snapshot
         if task.get("oracle_snapshot"):
@@ -45,10 +50,12 @@ def inspect_task(task: dict, settings: dict) -> dict:
     explicit_reference = settings.get("tasks", {}).get(task["name"], {}).get("reference_dir")
     reference = Path(explicit_reference or getattr(module, "SYSTEM_TEST_DIR", task["directory"])).resolve()
     external_names = list(getattr(module, "GOLDEN_REF_FILES", ()))
-    external_names += list(getattr(module, "CANONICAL_HEADERS", ()))
-    for field in ("CANONICAL_HEADER", "STIMULUS_FILE"):
-        if getattr(module, field, None):
-            external_names.append(getattr(module, field))
+    canonical_names = list(getattr(module, "CANONICAL_HEADERS", ()))
+    if header := getattr(module, "CANONICAL_HEADER", None):
+        canonical_names.append(header)
+    external_names += canonical_names
+    if stimulus := getattr(module, "STIMULUS_FILE", None):
+        external_names.append(stimulus)
     if not explicit_reference and external_names and any(not (reference / name).is_file() for name in external_names):
         # Legacy dataset scripts derive REALBENCH_ROOT from __file__, which
         # changes when copied here. Rebase that same resource layout only when
@@ -71,7 +78,9 @@ def inspect_task(task: dict, settings: dict) -> dict:
     root = Path(task["directory"]).resolve()
     refs = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in required if path.is_file() and not path.resolve().is_relative_to(root)}
+    fixed = {name: refs[str(reference / name)] for name in canonical_names if str(reference / name) in refs}
     return {"reference_dir": str(reference), "reference_files": refs,
+            **({"fixed_headers": fixed} if fixed else {}),
             "errors": ["Missing verification resource: " + p for p in missing]}
 
 
@@ -109,17 +118,33 @@ def verify(descriptor_path: Path, generated_dir: Path, output: Path) -> dict:
     return _verify_unbudgeted(descriptor_path, generated_dir, output)
 
 
+def _required_workflow_checks(result, descriptor, generated_dir, output):
+    if descriptor.get("independent_probes"):
+        return result
+    if handoff_path := descriptor.get("native_assembly_handoff"):
+        from .rtl_temporal_checks import check_required_obligations
+
+        check_required_obligations(result, read_json(Path(handoff_path), {}), generated_dir, output, descriptor)
+        if "required_obligations_fingerprint" in result:
+            atomic_json(output / "evaluation.json", result)
+    return result
+
+
 def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path) -> dict:
     """The caller sets cwd=output. No process-global chdir in the scheduler."""
     descriptor = read_json(descriptor_path)
     output.mkdir(parents=True, exist_ok=True)
+    if descriptor.get("benchmark") == "chipverilog":
+        from .chipverilog import verify as verify_chipverilog
+        return verify_chipverilog(descriptor_path, generated_dir, output)
     if descriptor.get("benchmark") == "realbench":
         from .realbench import simulate, finish
         try:
             calibration = descriptor.get("calibration", {})
             if calibration.get("status") != "pass":
                 raise ValueError("RealBench original implementation calibration has not passed")
-            return simulate(descriptor, generated_dir, output)
+            result = simulate(descriptor, generated_dir, output)
+            return _required_workflow_checks(result, descriptor, generated_dir, output)
         except Exception as exc:
             return finish({"status": "tool_error", "passed": False, "failure_kind": "verification_environment",
                            "top_module": descriptor["top_module"], "message": f"{type(exc).__name__}: {exc}"}, output)
@@ -167,16 +192,29 @@ def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path)
                     raise ValueError("verify_system must return (bool, message)")
                 passed, message = answer
                 result.update(status="pass" if passed else "fail", passed=passed, message=str(message))
+                metrics = simulation_metrics(str(message))
+                if metrics["per_signal"] or metrics["total_samples_mismatch"] is not None:
+                    result.update(metrics=metrics, samples=metrics["samples"],
+                                  mismatches=metrics["signal_mismatch_sum"] or metrics["total_samples_mismatch"] or 0)
                 # New dataset scripts expose structured tool-vs-design outcomes.
                 detail = read_json(output / "result.json", {})
                 if detail.get("status") in {"tool_error", "compile_timeout", "simulation_timeout"}:
                     result.update(status="tool_error", passed=False)
                 result["verifier_status"] = detail.get("status")
+                # A Verilator named-port diagnostic is a deterministic DUT
+                # interface failure.  Keep it in the repairable failure lane
+                # instead of treating the verifier process as unavailable.
+                diagnostic_text = "\n".join((str(message), json.dumps(detail, ensure_ascii=False)))
+                if result.get("status") == "tool_error" and re.search(
+                        r"(?:PINNOTFOUND|Pin not found|Instance attempts to connect to|missing port)",
+                        diagnostic_text, re.IGNORECASE):
+                    result.update(status="fail", passed=False, failure_kind="compile")
                 if not passed:
                     text = str(message).lower()
                     if descriptor.get("repo_ablation") and text.startswith("verilator compilation failed"):
                         result["failure_kind"] = "compile"
-                    elif not detail and any(marker in text for marker in ("not found", "file missing", "no such file", "timeout", "timed out")):
+                    elif result.get("failure_kind") != "compile" and not detail and any(
+                            marker in text for marker in ("not found", "file missing", "no such file", "timeout", "timed out")):
                         result["status"] = "tool_error"
         except Exception as exc:
             result.update(status="tool_error", message=f"{type(exc).__name__}: {exc}")
@@ -189,7 +227,7 @@ def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path)
             shutil.copy2(wave, output / "wave.vcd")
     result["source_fingerprint"] = tree_fingerprint(generated_dir) if generated_dir.is_dir() else None
     atomic_json(output / "evaluation.json", result)
-    return result
+    return _required_workflow_checks(result, descriptor, generated_dir, output)
 
 
 def check_system_submission(root: Path, fixed_headers: dict) -> tuple[str | None, list[str]]:
@@ -211,9 +249,32 @@ def check_system_submission(root: Path, fixed_headers: dict) -> tuple[str | None
 
 def public_system_evaluation(result: dict) -> dict:
     """Publish submitted-file diagnostics, DUT port errors and mismatch counts."""
-    status = result["status"]
+    raw_status = result["status"]
+    raw_message = str(result.get("message", ""))
+    # A repository verifier can fail before producing a structured result when
+    # Verilator rejects a named DUT port.  Preserve this deterministic compile
+    # failure for the repair agent instead of collapsing it into a generic
+    # ``tool_error`` that contains no actionable signal.
+    compile_diagnostic = bool(re.search(
+        r"(?:PINNOTFOUND|Pin not found|Instance attempts to connect to|missing port|Verilator compilation failed)",
+        raw_message,
+        re.IGNORECASE,
+    ))
+    status = "fail" if raw_status == "tool_error" and compile_diagnostic else raw_status
     public = {"status": status, "passed": status == "pass", "message": f"System verification: {status}"}
+    metrics = simulation_metrics(result.get("message", ""))
+    publish_metrics = status in {"pass", "fail"} and result.get("failure_kind") not in {"compile", "submission"}
+    hints = metric_hints(metrics) if publish_metrics else []
+    if hints:
+        public.update(metrics=metrics, samples=metrics["samples"], first_fail_time=metrics["first_fail_time"],
+                      mismatches=metrics["signal_mismatch_sum"] or metrics["total_samples_mismatch"] or 0)
+        public["message"] += "\n" + "\n".join(hints)
     if status != "fail":
+        if raw_status == "tool_error":
+            public.update(
+                failure_kind="verification_environment",
+                message=raw_message or "System verification tool failed before producing a verdict.",
+            )
         return public
     if result.get("failure_kind") == "submission":
         return {**public, "failure_kind": "submission", "message": result["message"]}
@@ -232,26 +293,39 @@ def public_system_evaluation(result: dict) -> dict:
                 pin = re.fullmatch(r"Instance attempts to connect to ('[\w$]+'), but it is a variable", diagnostic[4])
                 if pin:
                     interface_errors.append(f"%Error: DUT is missing port {pin[1]} (declared as an internal signal)")
-        else:
-            mismatch = re.match(r"^(?:Hint: )?(Output '[\w$.\[\]:-]+' has \d+ mismatches(?:\. First at time \d+)?|"
-                                r"Total mismatched samples is \d+(?: out of \d+ samples)?)", line)
-            if mismatch:
-                lines.append("Hint: " + mismatch[1])
-    if result.get("failure_kind") == "compile":
+    lines.extend(hints)
+    if result.get("failure_kind") == "compile" or (raw_status == "tool_error" and compile_diagnostic):
         # The reviewer consumes the message as well as the launcher exit code.
         # Keep the compile failure recognizable even without a publishable diagnostic.
         diagnostics = dict.fromkeys([*interface_errors, *lines])
         public.update(failure_kind="compile", message="\n".join(["%Error: Verilator compilation failed", *diagnostics]))
     elif lines or interface_errors:
-        from zerorepo.rtl_impl.debug_agent.sim_reviewer import sim_review_mismatch_cnt
-        message = "\n".join([*interface_errors, *lines])
-        public.update(message=message, mismatches=sim_review_mismatch_cnt(message))
+        public["message"] = "\n".join([*interface_errors, *lines])
+        public.setdefault("mismatches", 0)
+    if checks := result.get("required_obligation_results"):
+        public["required_obligation_results"] = [
+            {key: check[key] for key in ("module", "obligation_id", "check_id", "status", "evidence")}
+            for check in checks
+        ]
+        failures = [f"{check['module']}/{check['check_id']}: {check['evidence']}"
+                    for check in checks if check["status"] != "pass"]
+        if failures:
+            public["message"] += "\n" + "\n".join(failures)
+            public.setdefault("failure_kind", result.get("failure_kind") or "obligation_failure")
     return public
 
 
 def write_launcher(path: Path, descriptor: Path, python: str, script: Path, history: Path,
                    *, private_evidence: bool = False, system_ablation: bool = False) -> None:
     """Public CLI and ZeroRepo verify_system entrypoints share the same adapter."""
+    # The launcher changes its working directory to a per-verification scratch
+    # directory before invoking the verifier.  Keep every control-plane path
+    # absolute so a launcher created by a resume/debug path cannot silently
+    # resolve its descriptor or history relative to that scratch directory.
+    path = Path(path).expanduser().resolve()
+    descriptor = Path(descriptor).expanduser().resolve()
+    script = Path(script).expanduser().resolve()
+    history = Path(history).expanduser().resolve()
     source = f'''# Generated experiment verification entrypoint; do not edit.
 import json
 from pathlib import Path
@@ -282,6 +356,8 @@ def verify_system(generated_dir):
     if {private_evidence!r}:
         if {system_ablation!r}:
             from zerorepo.experiments.verification import public_system_evaluation
+            result.setdefault("submitted_files", [p.name for p in Path(generated_dir).iterdir() if p.is_file()]
+                              if Path(generated_dir).is_dir() else [])
             result = public_system_evaluation(result)
         else:
             from zerorepo.experiments.realbench import public_evaluation
@@ -309,3 +385,25 @@ if __name__ == "__main__":
     path.parent.mkdir(parents=True, exist_ok=True)
     history.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")
+
+
+def attach_workflow_evidence(evaluation: dict, handoff: dict, evidence: dict) -> dict:
+    """Bind explicit observations from the trusted verifier to the frozen candidate.
+
+    A successful benchmark verdict alone does not establish each temporal obligation.
+    """
+    snapshot = handoff["snapshot_fingerprint"]
+    observed = {}
+    if evidence.get("snapshot_fingerprint") == snapshot and evaluation.get("status") in {"pass", "fail"}:
+        for check in evidence.get("checks", []):
+            if check.get("status") in {"pass", "fail"} and check.get("evidence"):
+                identity = (check.get("module"), check.get("obligation_id"), check.get("check_id"))
+                observed[identity] = check
+    obligations = []
+    for item in handoff["pending_verification_obligations"]:
+        identity = (item["module"], item["obligation_id"], item["check_id"])
+        match = observed.get(identity, {})
+        if match.get("fragments") != item.get("fragments"):
+            match = {}
+        obligations.append({**item, "status": match.get("status", "pending"), "evidence": match.get("evidence")})
+    return {**evaluation, "snapshot_fingerprint": snapshot, "obligations": obligations}

@@ -1,6 +1,6 @@
 # 模块级 RTL 实验接入调研
 
-实现状态：RealBench 模块任务已接入；当前可执行命令与配置以 [README](../README.md#realbench-模块级实验) 和 [run_command.md](../run_command.md#realbench-模块级实验) 为准。下文保留接入前调研及候选接口，ChipVerilog 尚未接入。
+实现状态：RealBench 模块任务已接入，ChipVerilog 64 项任务也已接入 `scripts/run_rtl_experiments.py`。当前可执行命令与配置以 [README](../README.md#realbench-模块级实验) 和 [run_command.md](../run_command.md#realbench-模块级实验) 为准。下文保留接入前调研，涉及 ChipVerilog“尚未接入”的描述仅代表调研时状态。
 
 调研日期：2026-11-18。范围是本机现有 checkout；本次未调用模型、未启动生成实验、未修改实验运行代码或两个源数据集。
 
@@ -186,7 +186,7 @@ Codex/Claude Code 当前作为外部 CLI 进程运行，不会自动拥有 ZeroR
 
 ## 6. 命令与统计设计
 
-以下是建议新增的参数，**当前尚未实现，不能直接运行**：
+ChipVerilog 现在使用现有 runner 的 `--benchmark chipverilog` 参数。它复制 `description.txt` 到每个 attempt，调用 native planner 的 `--generate` 阶段，退出后调用官方 `tools/formal_equivalence.py` 一次。每个任务最多 3 个独立 repeat，某个 Agent 首次通过后后续 repeat 标记为 skipped，全批次默认最多 5 个 active runs。参考 RTL 和官方验证资源不会复制进 Agent 输入快照。
 
 ```bash
 # 保留原系统任务的默认行为；显式选择模块级原数据集。
@@ -201,10 +201,10 @@ python scripts/run_rtl_experiments.py run \
   --config configs/zerorepo_config.yaml --dry-run
 
 python scripts/run_rtl_experiments.py run \
-  --benchmark chipverilog --task-level module --dataset-root ../ChipVerilog \
-  --tasks all --agents zerorepo codex claude_code \
-  --repeats 5 --concurrency-per-task 2 --max-active-runs 6 \
-  --verification-protocol native --config configs/zerorepo_config.yaml
+  --benchmark chipverilog --dataset /home/tanhao/ChipVerilog \
+  --tasks all --agents zerorepo \
+  --repeats 3 --concurrency-per-task 1 --max-active-runs 5 \
+  --config configs/zerorepo_config.yaml
 ```
 
 建议输出增加 benchmark/粒度命名空间，旧系统批次路径保持兼容；例如模块结果放 `rtl_module_experiments/<benchmark>/<model>/<agent>/<batch>/<task>/run_N/attempt_N/`。同名的 `i2c_master_top` 等不会与系统任务或另一数据集混合。

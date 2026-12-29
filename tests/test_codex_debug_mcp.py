@@ -135,6 +135,7 @@ def test_mcp_exposes_only_the_task_scoped_codex_debug_tools() -> None:
         "record_debug_hypothesis",
         "list_vcd_signals",
         "probe_vcd",
+        "analyze_mismatch_conditions",
         "read_wave_observation",
         "read_debug_evidence",
         "run_check",
@@ -661,6 +662,80 @@ def test_isolated_provider_bridge_refuses_competing_model_address(tmp_path, extr
             pytest.fail('Must reject conflicting configuration before starting Codex')
 
 
+@pytest.mark.parametrize('statuses, expected', [([None, 503, 200], 200), ([401], 401), ([503, 503, 503], 503)])
+def test_provider_recovery_retries_pre_response_failures_only(tmp_path, monkeypatch, statuses, expected):
+    import http.client
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import socket
+    from threading import Thread
+
+    from zerorepo.rtl_impl.codex_debug import provider_bridge
+
+    requests = []
+    observed = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            status = statuses[len(requests)]
+            requests.append(status)
+            if status is not None:
+                self.send_response(status)
+                self.end_headers()
+
+    monkeypatch.setattr(provider_bridge, 'RETRY_DELAYS', (0, 0))
+    with HTTPServer(('127.0.0.1', 0), Upstream) as upstream:
+        thread = Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with provider_bridge.serve_provider(f'http://127.0.0.1:{upstream.server_port}/v1', 'model', 'key',
+                    observer=lambda *event: observed.append(event), recovery_dir=tmp_path) as address:
+                with socket.socket(socket.AF_UNIX) as relay:
+                    relay.settimeout(5)
+                    relay.connect(str(address))
+                    connection = http.client.HTTPConnection('localhost')
+                    connection.sock = relay
+                    connection.request('POST', '/v1/responses', body='{"model":"model"}',
+                                       headers={'Authorization': 'Bearer ' + provider_bridge.LOCAL_KEY})
+                    response = connection.getresponse()
+                    assert response.status == expected
+                    response.read()
+        finally:
+            upstream.shutdown()
+            thread.join()
+    assert requests == statuses
+    assert observed == {200: [('response', None)], 401: [('upstream_auth_failed', 401)],
+                        503: [('upstream_unavailable', 503)]}[expected]
+
+
+def test_provider_recovery_shares_one_probe_across_relays(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from zerorepo.rtl_impl.codex_debug.provider_bridge import ProviderRecovery
+
+    first = ProviderRecovery(tmp_path)
+    second = ProviderRecovery(tmp_path)
+    waiting = Event()
+    admitted = Event()
+
+    def follow():
+        waiting.set()
+        with second.admit() as probing:
+            admitted.set()
+            return probing
+
+    first.settled(False, False, 0)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with first.admit() as probing:
+            assert probing
+            future = pool.submit(follow)
+            assert waiting.wait(1)
+            assert not admitted.wait(.1)
+            first.settled(probing, True, 0)
+        assert future.result(timeout=2) is False
+
+
 def test_isolated_provider_bridge_rejects_outside_network_and_hosted_tools(tmp_path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -1131,6 +1206,55 @@ def test_codex_runner_preserves_accepted_rtl_on_scope_violation(
     ]
 
 
+def test_local_mcp_socket_delivers_large_wave_reply(monkeypatch):
+    import socket
+    from zerorepo.rtl_impl.codex_debug import mcp_server
+
+    wave = "01" * 150_000
+
+    async def probe(method, *args, **kwargs):
+        assert method == "probe_vcd"
+        return {"wave": wave}
+
+    monkeypatch.setattr(mcp_server, "_call", probe)
+
+    async def exercise():
+        server, client = socket.socketpair()
+        try:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        except PermissionError as exc:
+            server.close()
+            client.close()
+            pytest.skip(f"Host sandbox prevents configuring Unix sockets: {exc}")
+        task = asyncio.create_task(mcp_server._run_stdio(server))
+        reader, writer = await asyncio.open_connection(sock=client, limit=1024 * 1024)
+
+        async def request(method, params, request_id=None):
+            message = {"jsonrpc": "2.0", "method": method, "params": params}
+            if request_id is not None:
+                message["id"] = request_id
+            writer.write((json.dumps(message) + "\n").encode())
+            await writer.drain()
+            if request_id is not None:
+                reply = json.loads(await reader.readline())
+                assert reply["id"] == request_id
+                return reply["result"]
+
+        try:
+            await request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                         "clientInfo": {"name": "test", "version": "1"}}, 1)
+            await request("notifications/initialized", {})
+            result = await request("tools/call", {"name": "probe_vcd", "arguments": {"signals": ["out"]}}, 2)
+            assert result["structuredContent"]["wave"] == wave
+            assert await request("ping", {}, 3) == {}
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await task
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+
+
 def test_stdio_server_lists_tools(run_descriptor: CodexDebugRunDescriptor, tmp_path: Path) -> None:
     descriptor_path = tmp_path / "run_descriptor.json"
     descriptor_path.write_text(run_descriptor.model_dump_json(indent=2), encoding="utf-8")
@@ -1186,6 +1310,7 @@ def test_stdio_server_lists_tools(run_descriptor: CodexDebugRunDescriptor, tmp_p
         "record_debug_hypothesis",
         "list_vcd_signals",
         "probe_vcd",
+        "analyze_mismatch_conditions",
         "read_wave_observation",
         "read_debug_evidence",
         "run_check",

@@ -22,6 +22,7 @@ class ObservedFragmentContract(ContractModel):
     code_fingerprint: str
     analysis_mode: Literal["ast", "unavailable"] = "unavailable"
     complete: bool = False
+    parameters: dict[str, dict] = Field(default_factory=dict, exclude_if=lambda v: not v)
     declarations: dict[str, str] = Field(default_factory=dict)
     declaration_sites: dict[str, list[int]] = Field(default_factory=dict)
     context_declaration_sites: dict[str, list[int]] = Field(default_factory=dict)
@@ -37,3 +38,9 @@ class ObservedFragmentContract(ContractModel):
     diagnostics: list[str] = Field(default_factory=list)
     syntax_check: dict = Field(default_factory=dict)
     structural_status: Literal['checked', 'unavailable'] = 'unavailable'
+
+
+class ObservedModuleContract(ObservedFragmentContract):
+    """Observed facts for an atomic complete-module candidate."""
+    schema_version: str = "observed_module_contract_v1"
+    generation_unit: Literal["module"] = "module"

@@ -16,6 +16,7 @@ Example:
 
 import os
 from zerorepo.config.paths import realbench_root, verilator_bin
+from zerorepo.rtl_impl.simulation_metrics import metric_hints, simulation_metrics
 import re
 import shutil
 import subprocess
@@ -151,20 +152,16 @@ def parse_realbench_result(stdout):
 
     if "TIMEOUT" in stdout:
         return False, "Simulation timeout"
+    hints = "\n".join(metric_hints(simulation_metrics(stdout)))
     if output_mismatches:
-        return False, "Functional mismatches:\n" + "\n".join(
-            output_mismatches[:10]
-        )
+        return False, "Functional mismatches:\n" + hints
     if total_mismatches is None:
         return False, "No RealBench mismatch summary found; simulation may not have run"
     if total_mismatches != 0:
-        return False, (
-            "Functional mismatches: Total mismatched samples is "
-            f"{total_mismatches}"
-        )
+        return False, "Functional mismatches:\n" + hints
     if not output_checks:
         return False, "No RealBench output checks found; simulation may not have run"
-    return True, "Passed"
+    return True, "Passed\n" + hints
 
 
 def summarize_failure(stdout, stderr):

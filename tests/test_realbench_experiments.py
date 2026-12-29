@@ -279,6 +279,150 @@ def test_blocked_unstarted_runs_resume_without_new_attempts(module_case):
     assert tree_fingerprint(batch) == before
 
 
+def test_adaptive_module_progress_preserves_dispatch_diagnostics(tmp_path):
+    from zerorepo.experiments.cli import native_module_progress
+
+    state = dict(planner_runtime="codex", rtl_flow="module", native_method="adaptive_v2",
+                 task="dut", directory=str(tmp_path))
+    root = tmp_path/"workspace"
+    atomic_json(root/"plan/stage4/planning_gate_report.json", {"plan_revision": "rev"})
+    atomic_json(root/"plan/revisions/rev/plan.json", {"indices": {"dut": ["a", "b"]}})
+    atomic_json(root/"plan/state/native/progress.json", {"module": "dut", "granularity": "group"})
+    rows = {"a": {"status": "accepted"}}
+    atomic_json(root/"generate/metadata/fragments/dut.json", rows)
+    progress = native_module_progress(state)
+    assert (progress["stage"], progress["accepted"], progress["total"]) == ("stage5", 1, 2)
+    rows["b"] = {"status": "pending", "budget_exhausted": True,
+                 "dispatch_failure": {"started_at": 1, "seconds": 90}}
+    atomic_json(root/"generate/metadata/fragments/dut.json", rows)
+    progress = native_module_progress(state)
+    assert progress["budget_blocked"] == ["b"] and progress["granularity"] == "group"
+    assert progress["last_dispatch_failure"]["seconds"] == 90
+
+
+def test_adaptive_worker_resumes_degraded_module_through_final_verification(module_case, monkeypatch):
+    import shutil
+    import signal
+    import time
+    from dataclasses import dataclass
+    from test_rtl_workflow import FakeRTL
+    from zerorepo.experiments import runner, native_module_repair
+    from zerorepo.experiments.config import module_config
+    from zerorepo.experiments.continuation import continuation_plan, queue_continuation
+    from zerorepo.rtl_impl.module_planner.workflow import NativePlannerRunner
+    from zerorepo.rtl_impl.debug_agent import system_debug_runner
+
+    c = module_case
+    config = load_config(c["config"])
+    report = {"agents": {"zerorepo": {"errors": []}}, "tasks": {"dut": {"errors": []}},
+              "toolchain_bin": str(c["tools"])}
+    batch, credentials = runner.create_batch(c["config"], config, {"dut": c["tasks"]["dut"]}, ["zerorepo"],
+        1, 1, c["output"], report, .05, 100, None, rtl_flow="module")
+    for key, value in credentials.items():
+        monkeypatch.setenv(key, value)
+    manifest = read_json(batch/"manifest.json")
+    root = Path(manifest["runs"][0]["directory"])
+    path = root/"experiment.json"
+    state = read_json(path)
+    public = root/"input/rtl_dataset/dut"
+    workspace = root/"workspace"
+    (workspace/"generate/rtl").mkdir(parents=True)
+    shutil.copy2(public/"defs.v", workspace/"generate/rtl")
+    planner = NativePlannerRunner(output_root=workspace, runtime=FakeRTL(invalid="coverage"),
+                                  settings=module_config(config)["rtl_module_planner"])
+    planner.run(dict(task_id="dut", spec_md_files=[str(public/"dut.md")], required_top_module="dut",
+                     rtl_flow="module", module_task_context=read_json(public/"task_context.json")),
+                end_stage="stage6", run_system_debug=False)
+    state.update(execution_status="error", evaluation_status="generation_incomplete", exit_code=0,
+                 started_at=time.time()-10, duration_seconds=10)
+    atomic_json(path, state)
+    plan = continuation_plan(batch, manifest, [state], config, recover_native=True)
+    assert plan[0]["phase"] == "final_verification"
+    queue_continuation(batch, [state], plan, recover_native=True)
+
+    @dataclass
+    class Report:
+        generated_dir: str
+        status: str = "fixed"
+
+    class Debug:
+        codex_validation_trials = 1
+        def __init__(self, **kwargs):
+            self.debug_root = workspace/"debug/system"
+            assert kwargs["config"].max_trials == 30
+
+        def run_system(self, **kwargs):
+            assert kwargs["force_repair"]
+            assert json.loads(kwargs["contract_json"])["responsibility_trace"]["boundary_only"] == "dut"
+            candidate = self.debug_root/"dut/merged"
+            shutil.copytree(kwargs["candidate_root"], candidate)
+            (candidate/"dut.v").write_text("module dut(input a, output y); assign y=a; endmodule\n")
+            return Report(str(candidate))
+
+    monkeypatch.setattr(system_debug_runner, "SystemDebugRunner", Debug)
+    real_process = runner.run_process
+    def execute(command, **kwargs):
+        if "_native_module_repair" in command:
+            return native_module_repair.repair(path), ""
+        assert "_verify" in command
+        return real_process(command, **kwargs)
+    monkeypatch.setattr(runner, "run_process", execute)
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    result = runner.worker(path)
+    final = read_json(path)
+    assert result == 0, final["reason"]
+    assert final["evaluation_status"] == final["benchmark_status"] == "pass"
+    assert final["repair_rounds_used"] == 1 and final["elapsed_before_resume"] == 10
+    assert final["initial_rtl_fingerprint"] != final["final_rtl_fingerprint"]
+
+
+@pytest.mark.parametrize("limit", [7, 30])
+def test_adaptive_module_batch_and_preview(module_case, monkeypatch, capsys, limit):
+    from zerorepo.experiments import cli
+    from zerorepo.experiments.common import config_fingerprint
+    from zerorepo.experiments.runner import make_attempt
+
+    c = module_case
+    raw = yaml.safe_load(c["config"].read_text())
+    raw["rtl_debug"]["max_trials"] = limit
+    c["config"].write_text(yaml.safe_dump(raw))
+    config = load_config(c["config"])
+    def check(effective, tasks, agents):
+        assert effective["rtl_module_planner"]["method"] == "adaptive_v2"
+        assert effective["rtl_module_planner"]["include_spec_images"] is False
+        return {"agents": {"zerorepo": {"errors": []}}, "tasks": {"dut": {"errors": []}},
+                "toolchain_bin": str(c["tools"])}
+    monkeypatch.setattr(cli, "preflight", check)
+    monkeypatch.setattr(cli, "schedule", lambda *args, **kwargs: 0)
+    args = ["run", "--benchmark", "realbench", "--dataset", str(c["dataset"]), "--tasks", "module:dut",
+            "--config", str(c["config"]), "--repeats", "1", "--output-root", str(c["output"])]
+    assert main([*args, "--dry-run", "--json"]) == 0
+    preview, = json.loads(capsys.readouterr().out)["runs"]
+    assert preview["rtl_flow"] == "module" and preview["max_repair_rounds"] == limit
+    assert main([*args, "--rtl-flow", "module"]) == 0
+    batch = next((c["output"]/"_batches").iterdir())
+    manifest = read_json(batch/"manifest.json")
+    assert manifest["config_fingerprint"] == config_fingerprint(config)
+    assert main(["status", "--batch", str(batch)]) == 0
+    assert "method=adaptive_v2" in capsys.readouterr().out
+    record, = manifest["runs"]
+    assert record["run_id"] == preview["run_id"] == "dut--adaptive_v2--001"
+    assert record["agent"] == "zerorepo" and "native_comparison" not in manifest
+    for attempt in (1, 2):
+        if attempt == 2:
+            make_attempt(batch, manifest, record, config, manifest["preflight"])
+        directory = Path(record["directory"])
+        state = read_json(directory/"experiment.json")
+        assert state["max_repair_rounds"] == limit and state["native_method"] == "adaptive_v2"
+        launch = adapters.prepare(state, config)
+        assert "--generate" in launch["command"] and "--rtl-flow" in launch["command"]
+        effective = yaml.safe_load((directory/"runtime/config.yaml").read_text())
+        assert effective["rtl_module_planner"]["method"] == "adaptive_v2"
+        assert effective["rtl_debug"]["max_trials"] == limit
+        assert f"{limit} 轮修复" in (directory/"prompt.txt").read_text()
+        assert "planning_sources" in read_json(directory/"input/rtl_dataset/dut/task_context.json")
+
+
 @pytest.mark.parametrize('agent',['zerorepo','codex','claude_code'])
 @pytest.mark.parametrize('configured_trials',[30,7])
 def test_builtin_module_adapters_no_model_requests(module_case,agent,configured_trials):
@@ -539,6 +683,8 @@ print(json.dumps({'type':'result','subtype':'success','result':'修复轮数: 1'
         'EXHAUST_MODE',repr(exhaust_budget if isinstance(exhaust_budget,str) else ('1' if exhaust_budget else ''))))
     wrapper.chmod(0o755)
     raw=yaml.safe_load(c['config'].read_text())
+    # This stub implements the legacy mutable-RTL submission protocol, without a native handoff.
+    raw['rtl_module_planner'] = {'runtime': 'legacy'}
     raw['experiments']['python']=str(wrapper)
     raw['experiments']['agents']={name:{'binary':str(wrapper)} for name in ('codex','claude_code')}
     c['config'].write_text(yaml.safe_dump(raw))

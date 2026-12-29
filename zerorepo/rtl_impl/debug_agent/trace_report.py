@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
 
+from zerorepo.rtl_impl.simulation_metrics import simulation_metrics
 from .bash_tools import CommandResult
 from .kg_debug_reads import DebugReadsMaterializer, kg_debug_session_id, kg_dynamic_slice
 from .trace_slicer import RtlAssignment, RtlBlock, build_driver_map, dynamic_slice, parse_rtl_assignments, parse_rtl_blocks
@@ -22,7 +23,6 @@ _HINT_RE_ALT = re.compile(
     r"(?:Hint:\s+Output\s+)?'?(?P<sig>[A-Za-z_][A-Za-z0-9_]*)'?(?:\s+signal)?\s+has\s+(?P<cnt>\d+)\s+mismatches\.\s+First(?: mismatch occurred)? at time\s+(?P<t>\d+)",
 )
 _FAILED_RE = re.compile(r"SIMULATION FAILED - (?P<cnt>\d+)\s+MISMATCHES DETECTED.*FIRST AT TIME\s+(?P<t>\d+)", re.IGNORECASE)
-_MISMATCHES_RE = re.compile(r"^Mismatches:\s*(?P<cnt>\d+)\s*in\s*(?P<samples>\d+)\s*samples$", re.MULTILINE)
 
 
 def _extract_fail_signals_and_time(stdout: str) -> tuple[int | None, list[dict[str, Any]]]:
@@ -56,10 +56,7 @@ def _extract_fail_signals_and_time(stdout: str) -> tuple[int | None, list[dict[s
 
 
 def _extract_total_mismatches(stdout: str) -> int | None:
-    m = _MISMATCHES_RE.search(stdout)
-    if m:
-        return int(m.group("cnt"))
-    return None
+    return simulation_metrics(stdout)["total_samples_mismatch"]
 
 
 def _extract_topmodule_ports(rtl_text: str, module_name: str | None = None) -> dict[str, list[str]]:

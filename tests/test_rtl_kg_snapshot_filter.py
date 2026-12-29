@@ -119,6 +119,30 @@ def test_rtl_kg_edges_emit_explicit_neo4j_schema():
     assert edge["uid"] == edge["eid"]
 
 
+def test_neo4j_native_edge_delta_seeks_labeled_endpoints_only_for_native_facts():
+    ingestor = RTLNeo4jIngestor(Neo4jConnection("bolt://unused", "neo4j", "pw"))
+    queries = []
+
+    class Session:
+        def run(self, query, rows):
+            queries.append(query)
+            self.count = len(rows)
+            return self
+
+        def single(self):
+            return {"touched": self.count}
+
+    def edge(target):
+        return ingestor._normalize_edge(dict(type="BELONGS_TO", run_id="r", source_uid="r:native:block:b",
+                                              target_uid=target))
+
+    native = edge("r:native:module:leaf")
+    assert ingestor._ingest_edges(Session(), [native])["relationships_touched"] == 1
+    assert queries[-1].count(":NativePlanningFact") == 2
+    ingestor._ingest_edges(Session(), [native, edge("r:module:leaf")])
+    assert ":NativePlanningFact" not in queries[-1]
+
+
 def test_neo4j_ingestor_prefers_eid_for_relationship_uid():
     ingestor = RTLNeo4jIngestor(Neo4jConnection("bolt://unused", "neo4j", "pw"))
     reltype, source_uid, target_uid, props = ingestor._normalize_edge(

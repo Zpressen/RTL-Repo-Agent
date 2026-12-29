@@ -43,6 +43,50 @@ with open(os.environ["EVENTS"], "a") as stream:
 '''
 
 
+def test_switch_repair_model_reuses_verified_assembly_and_budget(tmp_path, monkeypatch):
+    from zerorepo.experiments.continuation import plan_repair_model, queue_continuation
+    from zerorepo.rtl_impl.module_planner import workflow
+
+    root = tmp_path / "attempt_001"
+    seed = root / "workspace/generate/rtl"
+    seed.mkdir(parents=True)
+    (seed / "dut.v").write_text("module dut; endmodule")
+    monkeypatch.setattr(workflow, "ready_snapshot", lambda *args, **kwargs: seed)
+    private = root / "workspace/debug/system/dut/state/codex_private"
+    accepted = private / "accepted_baseline/merged"
+    shutil.copytree(seed, accepted)
+    fingerprint = tree_fingerprint(seed)
+    evaluation = root / "verification/initial/result/evaluation.json"
+    atomic_json(evaluation, dict(status="fail", source_fingerprint=fingerprint))
+    atomic_json(root / "workspace/generate/metadata/assembly_handoff.json", dict(status="ready"))
+    state = dict(run_id="test", agent="zerorepo", planner_runtime="codex", native_method="adaptive_v2",
+                 rtl_flow="repo", benchmark="rtl_dataset", task="dut", top_module="dut", phase="repair",
+                 directory=str(root), initial_rtl_fingerprint=fingerprint, initial_evaluation_file=str(evaluation),
+                 started_at=1, duration_seconds=70, model="deepseek-flash", execution_status="interrupted",
+                 repeat=1, attempt=1, max_repair_rounds=30)
+    atomic_json(root / "experiment.json", state)
+    config = dict(llm=dict(base_url="https://api.deepseek.com"), rtl_debug=dict(enabled=True, backend="codex"))
+    plan = [dict(run_id="test", directory=str(root), phase="final_verification", started=True, session_id=None)]
+    model = "deepseek-v4-pro"
+    with pytest.raises(ValueError, match="interrupted repository repair"):
+        plan_repair_model([dict(plan[0], phase="agent")], [state], config, model)
+    atomic_json(private / "session_state.json", dict(counters=dict(validation_trials=1)))
+    with pytest.raises(ValueError, match="repair trials"):
+        plan_repair_model(plan, [state], config, model)
+    atomic_json(private / "session_state.json", dict(counters=dict(validation_trials=0, readonly_calls=69)))
+    (accepted / "dut.v").write_text("different")
+    with pytest.raises(ValueError, match="accepted baseline"):
+        plan_repair_model(plan, [state], config, model)
+    shutil.copyfile(seed / "dut.v", accepted / "dut.v")
+    plan_repair_model(plan, [state], config, model)
+    queue_continuation(tmp_path, [state], plan, recover_native=True)
+    result = read_json(root / "experiment.json")
+    assert result["model"] == "deepseek-flash" and result["repair_model"] == model
+    assert result["repair_model_history"][0]["counters"]["readonly_calls"] == 69
+    assert result["attempt"] == 1 and result["elapsed_before_resume"] == 70
+    assert result["max_repair_rounds"] == 30 and result["resume_phase"] == "final_verification"
+
+
 @pytest.fixture
 def sandbox(tmp_path):
     dataset = tmp_path / "dataset"
@@ -88,6 +132,97 @@ def run(command, timeout=120):
 
 def batch(sandbox):
     return next((sandbox["output"] / "_batches").iterdir())
+
+
+def test_repo_planning_progress_shows_stage_and_current_module(tmp_path, monkeypatch, capsys):
+    from zerorepo.experiments import cli
+
+    state = dict(directory=str(tmp_path), task="dut", run_id="dut--001", attempt=1,
+                 planner_runtime="codex", native_method="adaptive_v2", rtl_flow="repo",
+                 execution_status="running", evaluation_status="not_run", max_repair_rounds=30)
+    manifest = dict(batch_id="test", model="test", rtl_flow="repo")
+    monkeypatch.setattr(cli, "batch_states", lambda _: (manifest, [state.copy()]))
+    plan = tmp_path / "workspace/plan"
+    atomic_json(plan / "sources/index.json", {})
+    assert cli.native_module_progress(state)["stage"] == "stage1"
+    atomic_json(plan / "stage1/responsibility_graph.json", [])
+    assert cli.native_module_progress(state)["stage"] == "stage2"
+    attempts = plan / "state/native/attempts"
+    atomic_json(attempts / "old/attempt.json",
+                dict(keys=["initial_architecture"], status="running", started_at=1))
+    cli.show_status(tmp_path, False)
+    assert "stage2(初始架构规划)" in capsys.readouterr().out
+    atomic_json(plan / "stage2/architecture.json", {})
+    latest = attempts / "new/attempt.json"
+    record = dict(keys=["stage3_boundary/wb_regfile"], status="running", started_at=2)
+    atomic_json(latest, record)
+    cli.show_status(tmp_path, False)
+    assert "stage3(接口规划) wb_regfile" in capsys.readouterr().out
+    atomic_json(latest, {**record, "status": "ended"})
+    assert cli.native_module_progress(state) == {"stage": "stage3"}
+    revision = "3" * 64
+    atomic_json(plan / "revisions" / revision / "plan.json", {})
+    atomic_json(plan / "state/native/kg/current.json", {"revision": revision})
+    cli.show_status(tmp_path, False)
+    assert "正在同步知识图谱" in capsys.readouterr().out
+    atomic_json(plan / "stage4/planning_gate_report.json", {"status": "pass", "plan_revision": revision})
+    for key, expected in [("interface_revision/digest/stage3/dut", "stage4(接口联合修订) dut"),
+                          ("repository_recovery/dut", "stage5(整仓联合恢复) dut")]:
+        atomic_json(latest, {**record, "keys": [key]})
+        cli.show_status(tmp_path, False)
+        assert expected in capsys.readouterr().out
+    atomic_json(latest, dict(keys=["module-generation-fetch_core-3"], status="running", started_at=3))
+    cli.show_status(tmp_path, False)
+    assert "stage5(代码生成) module-generation-fetch_core-3" in capsys.readouterr().out
+    atomic_json(latest, dict(keys=["stage5/dut/__whole_body"], status="running", started_at=3))
+    state.pop("native_method")
+    atomic_json(plan / "state/native/policy.json", {"method": "adaptive_v2"})
+    atomic_json(plan / "state/native/progress.json", {"module": "dut", "granularity": "whole_module"})
+    atomic_json(plan / "revisions" / revision / "plan.json", {"indices": {"dut": ["__whole_body"]}})
+    cli.show_status(tmp_path, False)
+    assert "模块 0/1 dut whole_module" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flow", ["repo", "module"])
+def test_repair_progress_distinguishes_accepted_and_trial(tmp_path, monkeypatch, capsys, flow):
+    from zerorepo.experiments import cli
+
+    state = dict(directory=str(tmp_path), task="dut", run_id="dut--001", attempt=1,
+                 planner_runtime="codex", rtl_flow=flow, phase="repair", max_repair_rounds=30,
+                 execution_status="running", evaluation_status="not_run")
+    manifest = dict(batch_id="test", model="test", rtl_flow=flow)
+    monkeypatch.setattr(cli, "batch_states", lambda _: (manifest, [state.copy()]))
+    workspace = tmp_path / "workspace"
+    atomic_json(workspace / "generate/metadata/assembly_handoff.json", {"status": "degraded"})
+    path = workspace / "debug/system/dut/state/codex_private/session_state.json"
+    session = {"counters": {"readonly_calls": 36, "validation_trials": 3},
+               "accepted_sim": {"mismatch_count": 1041},
+               "last_validation": {"validation_trial": 3, "status": "evaluated",
+                                   "sim_completed": True, "mismatch_count": 863}}
+    atomic_json(path, session)
+    cli.show_status(tmp_path, False)
+    line = capsys.readouterr().out
+    assert "降级候选 诊断调用 36 保留版 mismatch=1041 试修 mismatch=863 repairs=3/30" in line
+    cli.show_status(tmp_path, True)
+    progress = json.loads(capsys.readouterr().out)["runs"][0]["native_progress"]
+    assert progress["mismatch_count"] == 1041
+    assert progress["last_trial_mismatch_count"] == 863
+
+    session["last_validation"] = {"status": "lint_failed", "validation_trial": 4,
+                                  "sim_completed": False, "mismatch_count": 0}
+    atomic_json(path, session)
+    cli.show_status(tmp_path, False)
+    assert "保留版 mismatch=1041 试修无指标(lint_failed)" in capsys.readouterr().out
+
+    session["last_validation"] = {"status": "accepted"}
+    session["accepted_sim"]["mismatch_count"] = 0
+    atomic_json(path, session)
+    cli.show_status(tmp_path, False)
+    assert "保留版 mismatch=0 repairs=" in capsys.readouterr().out
+    session["accepted_verification"] = {"metrics_available": False}
+    atomic_json(path, session)
+    cli.show_status(tmp_path, False)
+    assert "保留版 mismatch=暂无" in capsys.readouterr().out
 
 
 def interrupted_zerorepo_batch(sandbox, repeats=1):
@@ -369,6 +504,27 @@ def test_monitor_recognizes_controller_loss_and_worker_finishes_independently(sa
             process.wait(timeout=20)
         if state:
             until(lambda: not is_alive(state.get("worker_identity")))
+
+
+def test_hidden_workers_require_live_scheduler_lock_and_fresh_heartbeats(tmp_path):
+    from zerorepo.experiments.runner import controller_lock
+
+    now = time.time()
+    controller = dict(status="running", identity={"pid": 99999991, "start_ticks": "1"}, heartbeat_at=now)
+    run = dict(execution_status="running", worker_identity={"pid": 99999992, "start_ticks": "2"},
+               heartbeat_at=now, started_at=now, agent="zerorepo", directory=str(tmp_path))
+    manifest = dict(poll_interval=5, stall_seconds=1800, runs=[run])
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "controller.json").write_text(json.dumps(controller))
+    record = tmp_path / "experiment.json"
+    record.write_text(json.dumps(run))
+    with controller_lock(tmp_path):
+        observed = batch_states(tmp_path)[1][0]
+        assert observed["execution_status"] == "running" and observed["warnings"] == ["heartbeat_only"]
+        record.write_text(json.dumps(dict(run, heartbeat_at=now - 60)))
+        assert batch_states(tmp_path)[1][0]["execution_status"] == "interrupted"
+    record.write_text(json.dumps(run))
+    assert batch_states(tmp_path)[1][0]["execution_status"] == "interrupted"
 
 
 def test_model_slugs_credentials_and_pid_reuse():
@@ -735,3 +891,68 @@ def test_neo4j_transaction_timeout_reports_readiness_instead_of_connection_failu
     assert 'accepted the connection' in message and '30s transaction timeout' in message
     assert 'uri is reachable' not in message and 'test-only-db-password' not in message
     assert calls == ['connected', ('RETURN 1 AS ok', 30)]
+
+
+@pytest.mark.parametrize("used,limit,seconds", [(30, 360, 118800), (13, 60, 43200)])
+def test_extend_only_exhausted_repository_session(tmp_path, monkeypatch, used, limit, seconds):
+    from zerorepo.experiments.continuation import continuation_plan, queue_continuation
+    from zerorepo.experiments.runner import attempt_timeout
+    from zerorepo.rtl_impl.codex_debug.history import tree_manifest
+    from zerorepo.rtl_impl.module_planner import workflow
+
+    root = tmp_path / "attempt_001"
+    public = root / "input/rtl_dataset/dut"
+    public.mkdir(parents=True)
+    (public / "spec.md").write_text("spec")
+    descriptor = root / "task.json"
+    atomic_json(descriptor, {"input_fingerprint": tree_fingerprint(public)})
+    private = root / "workspace/debug/system/dut/state/codex_private"
+    accepted = private / "accepted_baseline/merged"
+    accepted.mkdir(parents=True)
+    rtl = accepted / "dut.v"
+    rtl.write_text("module dut; endmodule")
+    monkeypatch.setattr(workflow, "ready_snapshot", lambda *args, **kwargs: accepted)
+    atomic_json(private / "session_state.json", {"counters": {"validation_trials": used},
+                                                "accepted_manifest": tree_manifest(accepted)})
+    state = dict(agent="zerorepo", run_id="selected", task="dut", top_module="dut", attempt=1,
+                 execution_status="completed", evaluation_status="fail", native_repair_status="fail",
+                 task_level="system", planner_runtime="codex", rtl_flow="repo", benchmark="rtl_dataset",
+                 directory=str(root), repeat=1, model="deepseek-flash", repair_model="deepseek-v4-pro",
+                 max_repair_rounds=30, repair_rounds_used=used, started_at=10, duration_seconds=15031)
+    path = root / "experiment.json"
+    atomic_json(path, state)
+    manifest = dict(rtl_flow="repo", benchmark="rtl_dataset", timeout_seconds=28800,
+                    runs=[dict(run_id="selected", task_descriptor=str(descriptor))])
+    config = dict(rtl_debug=dict(enabled=True, backend="codex", codex_timeout=10800))
+
+    def plan(limit):
+        return continuation_plan(tmp_path, manifest, [state], config, ["selected"], max_repair_rounds=limit)
+
+    if used < 30:
+        report = root / "verification/native_repair.json"
+        timeout = dict(status="fail", debug_trials=used, max_repair_rounds=30,
+                       reason="Codex debug run timed out after 10800s; parent verifier rejected the accepted RTL baseline")
+        for invalid in [dict(timeout, debug_trials=used - 1), dict(timeout, reason="verifier rejected")]:
+            atomic_json(report, invalid)
+            with pytest.raises(ValueError, match="exhausted"):
+                plan(limit)
+        atomic_json(report, timeout)
+    with pytest.raises(ValueError, match="greater than"):
+        plan(30)
+    extension = plan(limit)
+    assert extension[0]["phase"] == "final_verification"
+    assert read_json(path) == state
+    queue_continuation(tmp_path, [state], extension)
+    updated = read_json(path)
+    assert updated["attempt"] == 1 and updated["repair_model"] == "deepseek-v4-pro"
+    assert updated["repair_rounds_used"] == used and updated["native_repair_limit_override"] == limit
+    assert updated["elapsed_before_resume"] == 15031 and updated["native_repair_timeout"] == seconds
+    assert attempt_timeout(manifest, updated) == 28800 + seconds and attempt_timeout(manifest, {}) == 28800
+    with pytest.raises(ValueError, match="attempt status changed"):
+        queue_continuation(tmp_path, [state], extension)
+    rtl.write_text("changed")
+    with pytest.raises(ValueError, match="checksum"):
+        plan(limit)
+    state["repair_rounds_used"] = 29
+    with pytest.raises(ValueError, match="exhausted"):
+        plan(limit)

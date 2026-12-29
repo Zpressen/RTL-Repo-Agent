@@ -5,6 +5,8 @@ from collections import defaultdict
 from .common import ACTIVE
 
 MAX_ATTEMPTS = 5
+CHIPVERILOG_MAX_ATTEMPTS = 3
+SUCCESSFUL_EVALUATIONS = {'pass', 'compile_pass'}
 
 
 def module_key(run: dict) -> tuple[str, str]:
@@ -14,7 +16,7 @@ def module_key(run: dict) -> tuple[str, str]:
 def passed_modules(states) -> dict[tuple[str, str], str]:
     passed = {}
     for state in states:
-        if state['evaluation_status'] == 'pass' and state['execution_status'] not in ACTIVE:
+        if state['evaluation_status'] in SUCCESSFUL_EVALUATIONS and state['execution_status'] not in ACTIVE:
             passed.setdefault(module_key(state), state['run_id'])
     return passed
 

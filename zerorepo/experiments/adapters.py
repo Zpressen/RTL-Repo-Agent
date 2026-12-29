@@ -10,7 +10,7 @@ import shutil
 import yaml
 
 from .common import ROOT, SCRIPT, digest, protect_config
-from .config import agent_options, binary, claude_base_url, python_binary
+from .config import agent_options, binary, claude_base_url, module_config, python_binary
 from .verification import write_launcher
 from .repair_budget import MODULE_REPAIR_LIMIT
 
@@ -35,7 +35,17 @@ def prompt_for(state: dict, *, native_repair: bool = False) -> str:
         return f"""阅读 `{spec}` 和 `{input_dir / 'ours_plan'}` 中的冻结规划，实现系统 DUT `{state['top_module']}`。
 按 `stage4/module_plans.json` 和各模块骨架生成完整的多文件 Verilog。将文件平铺写入 `{workspace / 'rtl'}`，顶层文件名使用 `{state['top_module']}.v`。使用公开的 `fixed_headers`，保持这些头文件内容原样。
 本会话只负责生成首版 RTL，可使用本地语法检查。框架会在你退出后执行系统验证，并另启修复会话。直接生成文件并汇报交付。"""
+    if state.get("benchmark") == "chipverilog":
+        return f"""阅读 `{spec}` 和同目录的 `task_context.json`，实现 ChipVerilog 任务 `{state['top_module']}`。
+使用 task_context 中冻结的 public_contract、active_preprocessed target_interface 和 fixed_headers。固定头文件内容必须原样保留，宏和条件端口按 active_macros 处理。只根据这些公开输入推导接口、位宽、时序、复位和功能语义。将完整 Verilog 实现写入 `{workspace / 'rtl'}`，目标模块名必须是 `{state['top_module']}`。可以生成目标模块所需的 helper，但不要生成 testbench、脚本或参考实现。
+
+本阶段只负责规划和生成，完成后直接退出并报告交付文件。框架会在退出后执行编译、固定接口门禁以及一次 ChipVerilog 官方等价或仿真验证。验证结束后直接记录结果，不启动 RTL 修复轮次。不要读取官方 RTL、Des、Result、历史实验或其他目录，不要修改输入和验证入口，不要根据固定测试输入硬编码。"""
     if state.get("task_level") == "module":
+        if state.get("native_method") == "adaptive_v2":
+            return f"""根据 `{spec}` 与同目录的 task_context.json 实现 RealBench 模块 `{state['top_module']}`。
+使用 adaptive_v2，保留目标模块名、参数、端口、固定头文件和 external_modules 接口。只生成目标模块。
+框架对组装快照运行 RealBench 初验，根据公开诊断和波形最多进行 {state['max_repair_rounds']} 轮修复，再独立终验。
+禁止读取参考实现和私有验证资源，禁止针对测试输入或周期硬编码。"""
         wave = shlex.join([*verifier, 'wave'] if native_codex else [state['python'], str(SCRIPT), 'wave'])
         return f"""阅读 `{spec}` 和同目录的 `task_context.json`，从零实现 RealBench 模块 `{state['top_module']}`。直接执行任务，不进入 Plan 模式等待确认。
 
@@ -110,7 +120,10 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
                 "RTL_EXPERIMENT_BASE_URL": llm.get("base_url") or ""})
     history = attempt / "verification/history"
     descriptor = Path(state["task_descriptor"])
-    private_evidence = agent == "zerorepo" and (state.get("benchmark") == "realbench" or bool(group))
+    system_evidence = bool(group) or (state.get("planner_runtime") == "codex" and state.get("rtl_flow") == "repo"
+                                      and config.get("rtl_debug", {}).get("enabled") is True)
+    private_evidence = agent == "zerorepo" and (state.get("benchmark") == "realbench" or
+                                                  (system_evidence and state.get("benchmark") != "chipverilog"))
     if not dry_run and not generation_only:
         if agent == 'codex':
             from .native_codex import VERIFY_CLIENT
@@ -119,7 +132,7 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
             (inputs / 'verify.py').write_text(VERIFY_CLIENT, encoding='utf-8')
         else:
             write_launcher(inputs / "verify.py", descriptor, python, SCRIPT, history, private_evidence=private_evidence,
-                           system_ablation=bool(group))
+                           system_ablation=system_evidence)
     prompt = prompt_for(state, native_repair=native_repair)
     if not dry_run and not repair:
         (attempt / ("repair_prompt.txt" if native_repair else "prompt.txt")).write_text(prompt, encoding="utf-8")
@@ -141,7 +154,7 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
             shutil.copytree(inputs / "rtl_dataset" / state["task"] / "verify_test", proxy,
                             dirs_exist_ok=bool(state.get("continued_at")))
             write_launcher(proxy / state["verifier_name"], descriptor, python, SCRIPT, history,
-                           private_evidence=private_evidence, system_ablation=bool(group))
+                           private_evidence=private_evidence, system_ablation=system_evidence)
             if group:
                 from .ablation import install_headers
                 from zerorepo.rtl_impl.reference_isolation import COMPILER_HEADERS_ENV
@@ -149,7 +162,33 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
                 fixed_headers = install_headers(workspace, inputs / "rtl_dataset" / state["task"] / "fixed_headers")
                 if fixed_headers:
                     env[COMPILER_HEADERS_ENV] = json.dumps(fixed_headers)
-            if state.get("task_level") == "module":
+            elif state.get("planner_runtime") == "codex" and state.get("rtl_flow") == "repo" and state.get("benchmark") == "rtl_dataset":
+                from hashlib import sha256
+                from .ablation import install_headers
+                from zerorepo.rtl_impl.reference_isolation import COMPILER_HEADERS_ENV
+
+                desc = json.loads(descriptor.read_text())
+                staged = runtime / "public_system_headers"
+                for name, digest_expected in desc.get("fixed_headers", {}).items():
+                    if Path(name).name != name:
+                        raise ValueError("Canonical header must be a basename")
+                    data = (Path(desc["reference_dir"]) / name).read_bytes()
+                    if sha256(data).hexdigest() != digest_expected:
+                        raise ValueError(f"Canonical header changed: {name}")
+                    staged.mkdir(exist_ok=True)
+                    (staged / name).write_bytes(data)
+                fixed_headers = install_headers(workspace, staged)
+                if fixed_headers:
+                    env[COMPILER_HEADERS_ENV] = json.dumps(fixed_headers)
+            elif state.get("benchmark") == "chipverilog" and state.get("rtl_flow") == "module":
+                from .ablation import install_headers
+                from zerorepo.rtl_impl.reference_isolation import COMPILER_HEADERS_ENV
+
+                public = inputs / "rtl_dataset" / state["task"]
+                fixed_headers = install_headers(workspace, public / "fixed_headers")
+                if fixed_headers:
+                    env[COMPILER_HEADERS_ENV] = json.dumps(fixed_headers)
+            if state.get("task_level") == "module" and state.get("benchmark") == "realbench":
                 public = inputs / "rtl_dataset" / state["task"]
                 desc = json.loads(descriptor.read_text())
                 shutil.copy2(Path(desc["oracle_snapshot"]) / (state["task"] + "_testbench.sv"), proxy / (state["task"] + "_testbench.sv"))
@@ -167,6 +206,17 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
                      "workspace_path": str(workspace / "generate/rtl" / source.name),
                      "mode": "frozen_module_header", "must_include": source.name not in included}
                     for source in headers])
+        if state.get("rtl_flow") == "module":
+            if state.get("native_method") == "adaptive_v2":
+                frozen = module_config(frozen)
+            else:
+                # Pin the original runtime for pre-v2 batches, including unstarted attempts.
+                planner = frozen.setdefault("rtl_module_planner", {})
+                planner.setdefault("runtime", state.get("planner_runtime", "legacy"))
+                planner.setdefault("method", "native_v1")
+        elif method := state.get("native_method"):
+            frozen["rtl_module_planner"].update(method=method, independent_probes=True)
+            frozen["rtl_debug"]["max_trials"] = 30
         frozen.setdefault("rtl_debug", {}).update({"oracle_root": str(runtime / "oracle"),
             "toolchain_bin": state.get("toolchain_bin", ""), "codex_use_llm_config": True,
             "codex_model": "", "codex_profile": ""})
@@ -177,7 +227,9 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
             debug = frozen["rtl_debug"]
             debug.update(enabled=True, backend=debug_backend(group, config), codex_multi_agent=False)
             debug.setdefault("codex_bin", binary(config, "codex"))
-        if state.get("task_level") == "module":
+        if state.get("task_level") == "module" and state.get("native_method") == "adaptive_v2":
+            frozen["rtl_debug"]["max_trials"] = state.get("max_repair_rounds", frozen["rtl_debug"]["max_trials"])
+        elif state.get("task_level") == "module":
             frozen["rtl_debug"]["max_trials"] = min(
                 MODULE_REPAIR_LIMIT, int(frozen["rtl_debug"].get("max_trials", MODULE_REPAIR_LIMIT)))
         env.update({"ZEROREPO_CODEX_USE_LLM_CONFIG": "true", "ZEROREPO_CODEX_MODEL": "",
@@ -186,13 +238,21 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False, repair: bool = 
                    "--phase", "rtl_planner", "--rtl-spec", state.get("resume_spec_path") or str(inputs / "rtl_dataset" / state["task"] / state["spec_name"]),
                    "--repo", str(workspace), "--checkpoint", str(workspace / "plan/state/kg"),
                    "--rtl-output-dir", str(workspace)]
+        if state.get("planner_runtime") == "codex":
+            env[ENVIRONMENT_FLAG] = POLICY
+            command.append("--generate")
+            if state.get("top_module") and state.get("task_level") != "module":
+                command.extend(["--rtl-top-module", state["top_module"]])
         if group and state.get("top_module"):
             command.extend(["--rtl-top-module", state["top_module"]])
         if state.get("resume_from") or state.get("in_place_resume"):
             command.append("--resume")
-        if state.get("task_level") == "module":
+        # The native planner needs the frozen verifier/reference descriptor for
+        # both module and repository flows.  Repository tops also receive a
+        # Stage 0 verification-interface manifest and active-macro probe.
+        env["ZEROREPO_RTL_MODULE_DESCRIPTOR"] = str(descriptor)
+        if state.get("task_level") == "module" and state.get("benchmark") in {"realbench", "chipverilog"}:
             command.extend(["--rtl-task-context", str(inputs / "rtl_dataset" / state["task"] / "task_context.json")])
-            env["ZEROREPO_RTL_MODULE_DESCRIPTOR"] = str(descriptor)
         if state.get("rtl_flow") == "module":
             command.extend(["--rtl-flow", "module"])
     elif agent == "codex":

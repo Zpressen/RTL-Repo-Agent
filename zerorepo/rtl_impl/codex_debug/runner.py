@@ -22,6 +22,7 @@ from zerorepo.rtl_impl import reference_isolation
 
 from .schemas import CodexDebugRunDescriptor
 from .policy import run_budget
+from . import progress
 
 
 TOOL_NAMES = [
@@ -71,10 +72,14 @@ Use the zerorepo_rtl_debug MCP tools for verification and derive the RTL from it
    max_chars around 2500. For wiring, query one instance's connections or one signal's drivers.
    For a timing question, trace one signal at the failing time, with its hierarchy_path when needed,
    or probe a narrow VCD window. Expand one scope at a time when a specific question remains.
-3. Repair one cause or a group of related failures in a coherent RTL patch. Include the interface,
-   wiring, and logic changes that need to work together, across modules if needed. Call
+3. Repair one cause or a group of related failures together, across modules if needed.
+   Keep the public top interface, headers and module set fixed.
+   Only when the responsibility trace permits joint_interfaces, add or resize internal ports
+   together with every parent instance, using driven, exact-width direct nets. Preserve port names,
+   order, direction, clocks and write owners. New combinational loops block acceptance. Call
    validate_rtl_changes(action="evaluate") when the patch is complete enough for useful feedback.
-   Handle independent failures in separate candidates. Review the result and explicitly accept or
+   Compare total_samples_mismatch (bad samples), signal_mismatch_sum (all output errors),
+   first_fail_time and per-signal regressions. Missing counters are unknown. Explicitly accept or
    roll back. An accepted intermediate baseline may still fail verification. Final verification
    determines PASS. At the patch limit, resolve the existing candidate and end the turn without
    submitting another edit. After the candidate decision, report the result and next blocker briefly
@@ -193,6 +198,14 @@ class CodexDebugRunner:
         deadline = None if self.timeout is None else time.monotonic() + self.timeout
         episode = max(0, descriptor.codex_episode - 1) if descriptor.codex_session_id else 0
         session_id = descriptor.codex_session_id
+        enabled = progress.enabled(descriptor)
+        stalled = False
+        if enabled:
+            _, state = progress.load(descriptor)
+            episode = max(episode, state["episode"])
+            if state["action"] == "restart" and session_id == state.get("previous_session"):
+                session_id = ""
+            stalled = state["action"] == "stalled"
         output_limit_resume = False
         if session_id:
             previous_trace = descriptor.private_root / f"codex_trace_episode_{episode:03d}.jsonl"
@@ -216,10 +229,11 @@ class CodexDebugRunner:
             bootstrap = CodexDebugSession(descriptor, logger=self.logger)
             bootstrap.close()
 
-        while True:
+        while not stalled:
             previous_status = self._read_status(descriptor.private_root)
             previous_budgets = previous_status.get("budgets") or {}
-            if int(previous_budgets.get("validation_trials") or 0) >= descriptor.max_validation_trials:
+            if (int(previous_budgets.get("validation_trials") or 0) >= descriptor.max_validation_trials
+                    or previous_budgets.get("remaining_static_rejections") == 0):
                 break
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
@@ -282,6 +296,7 @@ class CodexDebugRunner:
                         env=process_env, read_only=(descriptor.spec_root,),
                         writable=(descriptor.merged_root, codex_home, last_message_path),
                         mounts=[(address, SOCKET_PATH), *((p, p) for p in config_files if p.is_file())],
+                        recovery_dir=process_env.get(provider_bridge.RECOVERY_ENV),
                     ))
                     remaining = None if deadline is None else deadline - time.monotonic()
                 exit_code, episode_timed_out, stdout, stderr = self._run_process(
@@ -333,8 +348,17 @@ class CodexDebugRunner:
                 if self._parent_episode_passes(descriptor, episode):
                     break
             budgets = status.get("budgets") if isinstance(status.get("budgets"), dict) else {}
-            if int(budgets.get("validation_trials") or 0) >= descriptor.max_validation_trials:
+            if (int(budgets.get("validation_trials") or 0) >= descriptor.max_validation_trials
+                    or budgets.get("remaining_static_rejections") == 0):
                 break
+            if enabled and session_id and not output_limit_resume:
+                action = progress.end_episode(descriptor, episode, previous_status, status, session_id)
+                if action == "restart":
+                    session_id = ""
+                    continue
+                if action == "stalled":
+                    stalled = True
+                    break
             if not session_id:
                 resume_unavailable = True
                 break
@@ -393,7 +417,7 @@ class CodexDebugRunner:
         budgets = status.get("budgets") if isinstance(status.get("budgets"), dict) else {}
         accepted_actions = int(budgets.get("accepted_actions") or 0)
         validation_trials = int(budgets.get("validation_trials") or 0)
-        reason_parts: list[str] = []
+        reason_parts: list[str] = ["stalled: independent investigation exhausted"] if stalled else []
         if timed_out:
             reason_parts.append(f"Codex debug run timed out after {self.timeout}s")
         elif exit_code != 0:
@@ -406,6 +430,8 @@ class CodexDebugRunner:
                 "Codex modified files outside merged RTL or changed the read-only spec"
                 + (f": {detail}" if detail else "")
             )
+        if budgets.get("remaining_static_rejections") == 0:
+            reason_parts.append("Static rejection budget exhausted")
         if not verifier_pass:
             reason_parts.append("parent verifier rejected the accepted RTL baseline")
         top_rtl = descriptor.top_rtl
@@ -427,7 +453,7 @@ class CodexDebugRunner:
 
     @staticmethod
     def _episode_guidance(descriptor: CodexDebugRunDescriptor, status: dict[str, Any]) -> list[str]:
-        guidance = []
+        guidance = [progress.guidance(descriptor, status)] if progress.enabled(descriptor) else []
         if descriptor.verification_backend == "trusted_case":
             latest = status.get("latest") or {}
             budgets = status.get("budgets") or {}
@@ -439,6 +465,12 @@ class CodexDebugRunner:
                 ) if key in latest},
                 "remaining_validation_trials": budgets.get("remaining_validation_trials"),
             }
+            metrics = latest.get("metrics") or {}
+            if metrics:
+                summary["latest"].update({key: metrics.get(key) for key in
+                    ("total_samples_mismatch", "samples", "signal_mismatch_sum")})
+            if "remaining_static_rejections" in budgets:
+                summary["remaining_static_rejections"] = budgets["remaining_static_rejections"]
             guidance.append("Current task status:\n" + json.dumps(summary, ensure_ascii=False))
         if descriptor.diagnosis_policy == "kg_guided":
             investigation = status.get("investigation") or {}
@@ -565,11 +597,12 @@ class CodexDebugRunner:
         if os.environ.get('ZEROREPO_WEB_JOB')=='1':
             server_args=['-m','zerorepo.rtl_impl.codex_debug.mcp_server','--bridge']
         package_root = Path(__file__).resolve().parents[3]
+        tools = TOOL_NAMES + (["analyze_mismatch_conditions"] if progress.enabled(descriptor) else [])
         values = [
             f"mcp_servers.zerorepo_rtl_debug.command={json.dumps(server_command)}",
             f"mcp_servers.zerorepo_rtl_debug.args={json.dumps(server_args)}",
             "mcp_servers.zerorepo_rtl_debug.required=true",
-            f"mcp_servers.zerorepo_rtl_debug.enabled_tools={json.dumps(TOOL_NAMES)}",
+            f"mcp_servers.zerorepo_rtl_debug.enabled_tools={json.dumps(tools)}",
             f"mcp_servers.zerorepo_rtl_debug.startup_timeout_sec={descriptor.verifier_timeout + 60}",
             f"mcp_servers.zerorepo_rtl_debug.tool_timeout_sec={descriptor.verifier_timeout + 60}",
         ]

@@ -15,10 +15,7 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
 
 项目介绍、环境配置和完整运行说明见 [README.md](README.md)。
 
-网页 demo 与交互工作台已迁移至独立的 RTL-Studio 仓库。
-
-Studio 的启动方式见其独立仓库文档。
-迁移说明见 [docs/rtl-studio-migration.md](docs/rtl-studio-migration.md)。
+网页工作台已迁至独立的 RTL-Studio 仓库，启动方式见该仓库的 README。
 
 ## 仓库级 RTL 多 Agent 批量实验
 
@@ -94,9 +91,7 @@ PATH="$PWD/.hdl-tools/bin:$PATH" ./.venv-rtl/bin/python scripts/run_rtl_experime
 
 ### ZeroRepo 模块规划流程
 
-新批次会在首次模型调用前检查冻结接口与依赖接口。宏头文件直接使用原文件，不由模型生成或修改；内部声明在 Stage3 保存前编译检查，漏写宏反引号等错误仅局部修正 `declarations`，不再到 Stage5 才作为环境问题中断。接口保留条件编译，必要宏头文件放在模块声明之前。原始固定资源错误和 debug 交付错误仍会保留现场并报告工具中断。运行命令、模型强度和预算不变；本次修正应新建批次运行，旧检查点不原地转换。
-
-增加 `--rtl-flow module` 后，新批次使用 `module_flow_v2`。Stage1 提取目标行为，Stage3 一次完成内部职责与骨架规划，Stage4 本地排序，Stage5/6 继续生成与验证。默认发送直连依赖接口，其他接口和公开宏可按需查阅。Neo4j 和 debug 后端继续遵循 YAML。默认 `--rtl-flow repo` 使用仓库架构规划，混合运行时该参数只改变 ZeroRepo。
+RealBench 的 ZeroRepo 任务默认使用 `--rtl-flow module` 和 `adaptive_v2`，固定顶层接口、宏头文件和外部依赖。规划器按任务选择整模块或分组生成，程序组装后交给 RealBench 验证。指定 `--rtl-flow repo` 可改用仓库架构规划。详见 [原生工作流](docs/rtl-native-workflow.md)。
 
 ```bash
 # 单个模块；先预检，不编译、不调用模型。
@@ -128,7 +123,7 @@ python scripts/check_module_flow_resources.py
 python scripts/validate_module_flow_backend.py
 ```
 
-`resume/retry` 继承批次流程，不能把旧仓库流程 attempt 切换成模块流程。新模式另建批次，历史结果不改写。模块规划、片段生成修正与功能修复分别记录；首次完整候选的验证是首次生成结果，最终独立复验是修复后结果，最多允许 15 个完整候选修订。模块模式遇到验证环境或必需图谱错误会保存进度并标为 `interrupted / tool_error`，可排除环境问题后续跑；不会自动重做已结束样本。
+`resume` 和 `retry` 继承批次流程。切换规划方法时新建批次。模块规划、片段生成修正与功能修复分别记录。首次候选的验证结果用于评估初次生成质量，独立终验用于评估最终交付。遇到 `interrupted / tool_error` 时，排除环境问题后可从原进度续跑。
 
 为 RealBench 命令加上 `--round-robin --max-active-runs 5` 可逐轮执行，并按任务顺序填充最多 5 个并发位置。每轮给尚未通过的模块一次尝试，整轮结束后才开始下一轮。`--repeats` 设定每个模块的尝试上限，`--timeout-seconds` 可限制单次尝试的执行时间。
 
@@ -210,9 +205,9 @@ python scripts/run_rtl_experiments.py wave --check-dir <check_dir> --mode first-
 
 每个任务只生成目标模块与必要的私有 helper，依赖由原验证环境提供。模型配置、ZeroRepo 规划方法与 debug 后端沿用 YAML。实际启动前先校准原版实现；成功结果复用，失败仅阻塞对应任务。校准、每轮仿真和最终独立复验都保留证据，源数据集不会被修改。
 
-模块级实验由框架强制限制为首次提交加 15 次修订，最多接收 16 个 RTL 版本。未修改代码的重复验证复用结果、不消耗次数；回退至先前版本属于一次修订。编译错误、接口错误和功能失败均属于候选验证。达到上限后，Worker 停止 Agent 及子进程，对最后获准版本单独复验；最终复验不额外占用修复次数，也不会接受超额的新代码。最后版本通过仍记为 `completed / pass`，否则执行状态为 `repair_budget_exhausted`，实际功能结果另行记录。
+ZeroRepo 的 `adaptive_v2` 模块任务按 `rtl_debug.max_trials` 限制修复验证次数，默认和上限均为 30。诊断调用单独计数，初验与独立终验不消耗修复轮数。
 
-计数、源码快照和验证账本保存在批次目录 `repair_budgets/<run_id>/attempt_*/`，由 Worker 的验证服务维护。Agent 通过本 attempt 的文件队列请求验证，不直接写账本。`status/watch` 显示 `repairs=已用/上限`，JSON/CSV 增加 `repair_rounds_used`、`candidate_submissions`、`max_repair_rounds`、`repair_budget_exhausted` 和 `stop_reason`，不依赖 Agent 自报。ZeroRepo 的原生 debug 预算仍不超过 15，YAML 更小的预算保留；系统级预算保持原设置。
+使用提交账本的模块级基线（如 Codex 和 Claude Code）允许首次提交和最多 15 次修订。账本与源码快照保存在 `repair_budgets/<run_id>/attempt_*/`。`status` 和 `watch` 显示各任务实际的 `repairs=已用/上限`。
 
 `resume` 默认继续原批次：已结束的成功、失败、环境错误、超时、预算耗尽与阻塞项均保持原结果；仅继续中断项和未开始项，并保持模块顺序、并发配置、原 attempt、RTL、日志与已用预算。Codex 使用原 `CODEX_HOME` 内的明确会话 ID，通过 `codex exec resume` 续接上下文；缺少会话时拒绝悄悄重新生成。ZeroRepo 在原工作目录使用检查点，Claude Code 使用原会话，自定义 Agent 的已开始任务需要配置 `resume_command`。最终复验被中断时只恢复复验，不再调用模型。暂停时间不计入硬时限，暂停前的执行耗时仍保留。
 
@@ -268,30 +263,13 @@ bash scripts/run_main.sh rtl_dataset/sdc_controller
 bash scripts/run_main.sh --plan
 ```
 
-`--plan` 和 `--generate` 互斥。当前统一版本为 `planning_compact_v3`。Stage4 只保存块引用和顺序。RealBench 模块可以将未完成的片段交给拼装和统一修复。Stage6 合并结果通过检查后才替换原候选。
-
-从原 attempt 接着跑 11 月 28 日的 RealBench 模块批次时，先加 `--dry-run`
-核对续跑清单。第一次正式升级使用 `--upgrade-planner`，之后中断使用普通 `resume`。
+`--plan` 和 `--generate` 互斥。原生流程的规划、生成和恢复命令见 [工作流说明](docs/rtl-native-workflow.md)。已有批次先检查续跑范围，确认后去掉 `--dry-run`。
 
 ```bash
-./.venv-rtl/bin/python scripts/run_rtl_experiments.py resume \
-  --batch 20261128T122904Z_384a58ef --upgrade-planner --dry-run
+python scripts/run_rtl_experiments.py resume --batch "$BATCH" --dry-run
 ```
 
-Stage5 默认仍在 600 秒无正文推理超时后停止。需要对照测试时，将
-`rtl_module_planner.request_policy.stages.stage5_codegen.retry_reasoning_timeout_once` 设为
-`true`，新批次允许同一片段在原有预算内重试一次。CSV 与 JSON 汇总记录该设置和实际重试次数。
-
-新版目录用 `--resume` 恢复阶段/片段，保留原 attempt、已结束结果、修复后的 RTL 和累计预算。旧检查点不自动转换；历史 ZeroRepo 批次改用：
-
-```bash
-.legacy_runtimes/pre_compact_20261121T114921Z/resume.sh \
-  --batch rtl_experiments/_batches/<旧批次ID> --dry-run
-```
-
-检查列表后去掉 `--dry-run`。该入口校验冻结文件哈希，读取旧批次原配置，仅从当前配置取得凭据。不得删除旧目录或清空预算来迁移实验。
-
-实际 API usage 见 `workspace/plan/state/request_usage.jsonl`、`plan/metrics.json`；初始/纠错/工具上下文字符计数见 `plan/payload_usage.jsonl`。首次完整候选的验证结果与修复后独立复验结果分开统计。字段审计、离线成本比较和完整恢复说明见 [精简规划](docs/compact-planning.md)。
+旧版精简规划的实际 API usage 见 `workspace/plan/state/request_usage.jsonl`、`plan/metrics.json`；初始/纠错/工具上下文字符计数见 `plan/payload_usage.jsonl`。首次完整候选的验证结果与修复后独立复验结果分开统计。字段审计、离线成本比较和完整恢复说明见 [精简规划](docs/compact-planning.md)。
 
 
 不传参数时：

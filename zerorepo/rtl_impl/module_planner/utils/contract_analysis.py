@@ -295,6 +295,18 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         if locations:
             report.diagnostics.append("AST diagnostics: " + ", ".join(locations))
 
+    for param in nodes:
+        if param.type != "param_assignment" or ancestor(param, {"function_declaration", "task_declaration",
+                                                                "generate_block", "seq_block"}):
+            continue
+        declaration = ancestor(param, {"parameter_declaration", "local_parameter_declaration"})
+        if declaration is None or len(param.named_children) != 2:
+            continue
+        key, expr = param.named_children
+        typ = next((text(c) for c in declaration.named_children if c.type != "list_of_param_assignments"), "")
+        report.parameters[text(key)] = dict(expression=text(expr), type=typ, line=line(param),
+                                            local=declaration.type == "local_parameter_declaration")
+
     def identifiers(node):
         return {text(n) for n in descendants(node) if n.type in {"simple_identifier", "escaped_identifier"}}
 
@@ -520,20 +532,28 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
             report.complete = report.complete and nested.complete
             report.diagnostics.extend(nested.diagnostics)
         if node.type == "hierarchical_instance" and line(node) > 0:
-            container = ancestor(node, {"module_instantiation"})
+            container = ancestor(node, {"module_instantiation", "interface_instantiation"})
             if container is None:
                 report.complete = False
                 report.diagnostics.append(f"Unresolved instance at line {line(node)}")
                 continue
-            child_node = next((n for n in container.named_children if n.type in {"simple_identifier", "module_identifier"}), None)
+            child_node = next((n for n in container.named_children
+                               if n.type in {"simple_identifier", "module_identifier", "interface_identifier"}), None)
             child = text(child_node) if child_node is not None else ""
+            if container.type == "interface_instantiation" and child not in (child_interfaces or {}):
+                report.complete = False
+                report.diagnostics.append(f"Interface/module ambiguity requires child interface: {child}")
+                continue
             name_node = next((n for n in node.named_children if n.type == "name_of_instance"), None)
             ports = {}
+            port_expressions = {}
             for conn in descendants(node):
                 if conn.type == "named_port_connection":
                     parts = list(conn.named_children)
                     if parts:
                         ports[text(parts[0])] = text(parts[-1]) if len(parts) > 1 else ""
+                        if len(parts) > 1:
+                            port_expressions[text(parts[0])] = parts[-1]
                 elif conn.type == "ordered_port_connection":
                     report.complete = False
                     report.diagnostics.append("Positional child connections need elaboration")
@@ -551,13 +571,18 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
                         report.diagnostics.append(f"Unknown child port {child}.{port_name}")
                         report.complete = False
                         continue
-                    refs = re.findall(r"\b[A-Za-z_][\w$]*\b(?:\[\d+(?::\d+)?\])?", connection)
+                    expression = port_expressions.get(port_name)
+                    refs = identifiers(expression) if expression is not None else set()
                     if port["direction"] == "output":
-                        report.assignments.append(ObservedAssignment(targets=refs, expression=connection,
+                        # Indexed connections drive the selected signal. Index
+                        # expressions are reads, including generate-loop indices.
+                        targets = re.findall(r"\b[A-Za-z_][\w$]*\b(?:\s*\[[^\[\]\n]+\])*", connection)
+                        report.assignments.append(ObservedAssignment(targets=targets, expression=connection,
+                            reads=sorted(refs - {base_signal(target) for target in targets}),
                             operator="instance_output", process_id=f"instance:{text(name_node) if name_node else node.start_byte}:{port_name}", line=line(node)))
                     elif port["direction"] == "input":
                         # Literal digits/base markers are not signal reads.
-                        input_reads = [] if sized_literal(connection) is not None else [base_signal(r) for r in refs]
+                        input_reads = [] if sized_literal(connection) is not None else sorted(refs)
                         report.assignments.append(ObservedAssignment(targets=[], reads=input_reads,
                             expression=connection, operator="instance_input", process_id=f"instance:{node.start_byte}", line=line(node)))
                     else:
@@ -566,7 +591,7 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
     if any(n.type in {"generate_region", "loop_generate_construct", "conditional_generate_construct"} for n in nodes):
         report.complete = False
         report.diagnostics.append("Generate constructs require elaboration")
-    if re.search(r"`(?!timescale\b|default_nettype\b)[A-Za-z_]", code):
+    if preprocessed is None and re.search(r"`(?!timescale\b|default_nettype\b)[A-Za-z_]", code):
         report.complete = False
         report.diagnostics.append("Preprocessor directives/macros require preprocessing")
     if re.search(r"\b(signed|unsigned)\b", code):
@@ -599,6 +624,27 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
     report.reads = sorted({s for a in report.assignments if a.scope == "module" or a.scope.startswith('block:')
                            for s in [*a.reads, *a.control_reads]})
     report.writes = sorted({base_signal(t) for a in report.assignments if a.scope == "module" for t in a.targets})
+    # Tree-sitter can leave continuous assignments adjacent to preprocessor
+    # directives as malformed net nodes. The compiler may still accept the
+    # RTL, so recover simple top-level ``assign lhs = rhs`` targets before the
+    # host compares observed writes with the frozen module contract.
+    cleaned_assigns = re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S)
+    cleaned_assigns = re.sub(r"(?m)^\s*`[^\n]*$", "", cleaned_assigns)
+    known_writes = set(report.writes)
+    for match in re.finditer(r"(?m)^\s*assign\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^;]+);", cleaned_assigns):
+        target = match.group(1)
+        if target in known_writes:
+            continue
+        line_no = cleaned_assigns.count("\n", 0, match.start()) + 1
+        rhs_names = set(re.findall(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b", match.group(2)))
+        report.assignments.append(ObservedAssignment(
+            targets=[target], reads=sorted(rhs_names),
+            expression=match.group(2), operator="assign",
+            process_id=f"regex_assign:{line_no}", scope="module", line=line_no))
+        known_writes.add(target)
+    report.reads = sorted({s for a in report.assignments if a.scope == "module" or a.scope.startswith('block:')
+                           for s in [*a.reads, *a.control_reads]})
+    report.writes = sorted(known_writes)
     report.potential_writes = sorted(set(report.potential_writes))
     report.local_symbols = sorted(set(report.local_symbols))
     # Both ANSI carry-forward and non-ANSI body declarations need the same
@@ -609,3 +655,34 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         report.ports = [{"name": p.name, "direction": p.direction, "width": p.width} for p in ansi_module_ports(code)]
     report.diagnostics = list(dict.fromkeys(report.diagnostics))
     return report
+
+
+def driven_net_signals(frame):
+    """Find internal and output nets that cannot be written by clocked processes."""
+    from zerorepo.rtl_impl.debug_agent.trace_slicer import _get_ts_parser
+
+    source = frame.encode()
+    nodes = list(descendants(_get_ts_parser().parse(source).root_node))
+    nets, variables = set(), set()
+    ansi_output_net = False
+    for node in nodes:
+        if node.type == "variable_decl_assignment":
+            name = next(iter(node.named_children), None)
+            if name is not None:
+                variables.add(source[name.start_byte:name.end_byte].decode())
+        elif node.type == "net_decl_assignment":
+            name = next(iter(node.named_children), None)
+            if name is not None:
+                nets.add(source[name.start_byte:name.end_byte].decode())
+        elif node.type in {"output_declaration", "ansi_port_declaration"}:
+            headers = [child for child in node.named_children if child.type.endswith(("_header", "_header1"))]
+            if node.type == "ansi_port_declaration" and headers:
+                header = headers[0]
+                ansi_output_net = header.type == "net_port_header1" and source[header.start_byte:header.end_byte].startswith(b"output")
+            if node.type == "ansi_port_declaration" and not ansi_output_net:
+                continue
+            if any(child.type in {"variable_port_type", "data_type"} for child in node.named_children):
+                continue
+            names = [part for part in descendants(node) if part.type == "port_identifier"]
+            nets.update(source[part.start_byte:part.end_byte].decode() for part in names)
+    return nets - variables

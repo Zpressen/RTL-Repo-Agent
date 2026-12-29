@@ -1,4 +1,8 @@
-"""Stage6: deterministic assembly, at most one model merge, then unified verification."""
+"""Legacy fragment assembly for frozen compatibility cases.
+
+Module-context runs validate complete modules directly and do not invoke this
+fragment merger.
+"""
 import re
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict
@@ -19,11 +23,12 @@ class DeferredFragments(BaseModel):
     fragments: dict[str, str]
 
 
-def assembly_issues(code, skeleton, module, *, integration_proposal=False, **compiler_options):
+def assembly_issues(code, skeleton, module, *, integration_proposal=False, free_body=False, combinational_outputs=(), **compiler_options):
     from zerorepo.rtl_impl.port_contracts import ansi_module_ports
     frame = skeleton.header + '\n' + skeleton.declarations + '\nendmodule'
     issues = []
-    if re.findall(r'\bmodule\s+([\w$]+)', code) != [module]:issues.append('Wrong module boundary')
+    declarations = re.sub(r'//[^\n]*|/\*.*?\*/', '', code, flags=re.S)
+    if re.findall(r'\bmodule\s+([\w$]+)', declarations) != [module]:issues.append('Wrong module boundary')
     if ansi_module_ports(code) != ansi_module_ports(frame):issues.append('Interface changed during assembly')
     report = checked_analysis(code, full_module=True, **compiler_options)
     if report.syntax_check['status'] == 'fail':
@@ -43,7 +48,7 @@ def assembly_issues(code, skeleton, module, *, integration_proposal=False, **com
             if not (len(sites) == 2 and port and port.direction == 'output' and storage and non_ansi):
                 issues.append(f'Duplicate shared declaration: {name}')
     owners = []
-    clocks = {s: b.clock_events for b in skeleton.blocks for s in b.writes}
+    clocks = {s: (() if s in combinational_outputs else b.clock_events) for b in skeleton.blocks for s in b.writes}
     for assignment in report.assignments:
         if assignment.scope != 'module':continue
         for target in assignment.targets:
@@ -51,7 +56,7 @@ def assembly_issues(code, skeleton, module, *, integration_proposal=False, **com
             if any(pid != assignment.process_id and overlaps(previous, target) for previous, pid in owners):
                 issues.append(f'Multiple drivers: {name}')
             owners.append((target, assignment.process_id))
-            if name in clocks and set(clocks[name]) != set(assignment.clock_events):
+            if not free_body and name in clocks and set(clocks[name]) != set(assignment.clock_events):
                 issues.append(f'Clock/reset events changed: {name}')
     return list(dict.fromkeys(issues)), report
 

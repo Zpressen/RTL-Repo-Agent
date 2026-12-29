@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Tuple
 
+from zerorepo.rtl_impl.simulation_metrics import simulation_metrics
 from .bash_tools import CommandResult, run_bash_command
 
 
@@ -35,8 +36,9 @@ def check_syntax(
     from .verification_context import active_syntax_checker
     checker=active_syntax_checker()
     if checker is None and os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR"):
-        from zerorepo.experiments.module_context import syntax_checker
-        checker = syntax_checker
+        from zerorepo.experiments.module_context import descriptor_has_module_boundary, syntax_checker
+        if descriptor_has_module_boundary(os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR")):
+            checker = syntax_checker
     if checker is not None:
         return checker(rtl_path,top_module=top_module,include_dirs=include_dirs,support_files=support_files)
     _require_executable("verilator")
@@ -96,6 +98,10 @@ def sim_review_mismatch_cnt(stdout: str) -> int:
         if m is not None:
             mismatch_cnt = int(m.group(1))
             return mismatch_cnt
+    metrics = simulation_metrics(stdout)
+    if metrics["signal_mismatch_sum"]:
+        return metrics["signal_mismatch_sum"]
+    # Older benches print bare signal names without the Output prefix.
     counts = [
         int(item)
         for item in re.findall(
@@ -105,16 +111,7 @@ def sim_review_mismatch_cnt(stdout: str) -> int:
     ]
     if counts:
         return sum(counts)
-    # Fallback for VerilogEval-style golden testbenches.
-    m2 = re.search(r"^Mismatches:\s*(\d+)\s*in\s*(\d+)\s*samples$", stdout, re.MULTILINE)
-    if m2:
-        mismatch_cnt = int(m2.group(1))
-        return mismatch_cnt
-    m3 = re.search(r"Hint:\s+Total mismatched samples is\s*(\d+)\s*out of\s*(\d+)\s*samples", stdout)
-    if m3:
-        mismatch_cnt = int(m3.group(1))
-        return mismatch_cnt
-    return mismatch_cnt
+    return metrics["total_samples_mismatch"] or 0
 
 
 def _local_include_sources(output_path_per_run: str, source_paths: list[str]) -> list[str]:

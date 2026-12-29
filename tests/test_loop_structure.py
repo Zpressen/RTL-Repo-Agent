@@ -55,6 +55,45 @@ def test_loop_bounds_are_shared_reads():
     assert fragment_issues(code,skeleton,skeleton.blocks[0])[0] == []
 
 
+def test_generate_instance_uses_known_child_ports_and_selected_output():
+    skeleton = Skeleton(
+        header="module dut(input clk, input [3:0] d, output [3:0] q);", declarations="",
+        blocks=[Block(id="lanes", kind="instance", goal="Connect lane cells", reads=["clk", "d"], writes=["q"])],
+    )
+    ports = {"lane": [{"name": "clk", "direction": "input"}, {"name": "d", "direction": "input"},
+                      {"name": "q", "direction": "output"}]}
+    code = """generate
+      genvar i;
+      for (i=0; i<4; i=i+1) begin : lanes
+        lane u_lane (.clk(clk), .d(d[i]), .q(q[i]));
+      end
+    endgenerate"""
+    issues, report = fragment_issues(code, skeleton, skeleton.blocks[0], ports)
+    assert issues == []
+    assert report.syntax_check["status"] == "pass"
+    assert report.writes == ["q"]
+    assert {"clk", "d"} <= set(report.reads)
+    assert report.instances[0]["ports"]["q"] == "q[i]"
+    assert [assignment.targets for assignment in report.assignments if assignment.operator == "instance_output"] == [["q[i]"]]
+
+
+def test_mixed_array_and_packed_selects_in_concatenation():
+    skeleton = Skeleton(
+        header="module dut(input clk, input [3:0] i, output reg [3:0] data);",
+        declarations="wire [15:0] crc [0:3];",
+        blocks=[Block(id="send", kind="sequential", goal="Send CRC bits", reads=["crc", "i"], writes=["data"],
+                      clock_events=["posedge clk"])],
+    )
+    code = "always @(posedge clk) data <= {crc[3][i], crc[2][i], crc[1][i], crc[0][i]};"
+    issues, report = fragment_issues(code, skeleton, skeleton.blocks[0])
+    assert issues == []
+    assert report.syntax_check["status"] == "pass" and report.structural_status == "checked"
+    assert len(report.syntax_check["net_select_groups"]) == 4
+    assert report.assignments[0].targets == ["data"]
+    assert set(report.assignments[0].reads) == {"crc", "i"}
+    assert report.assignments[0].expression == "{crc[3][i], crc[2][i], crc[1][i], crc[0][i]}"
+
+
 def test_private_scratch_values_do_not_hide_shared_reads():
     skeleton=Skeleton(header='module dut(input a, output reg y);',declarations='',
         blocks=[Block(id='compute',kind='combinational',goal='Compute',reads=['a'],writes=['y'])])

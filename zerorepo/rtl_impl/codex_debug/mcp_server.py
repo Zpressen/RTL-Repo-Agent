@@ -209,6 +209,12 @@ async def probe_vcd(
         investigation_id=investigation_id, hypothesis_id=hypothesis_id, purpose=purpose, detail=detail)
 
 
+@mcp.tool(description="Attribute failing samples to reset, enable, handshake, address, write, state, time or cofailure. Counts include denominators. Unknown means counters are unavailable or inconsistent.", annotations=READ_ONLY, structured_output=True)
+async def analyze_mismatch_conditions(signal: str | None = None, group_by: list[str] | str | None = None,
+                                      time_range: list[int] | None = None, limit: int = 10) -> dict[str, Any]:
+    return await _call("analyze_mismatch_conditions", signal, group_by, time_range, limit)
+
+
 @mcp.tool(description="Read a page of raw rows from a current-revision waveform observation. Pages cover the stored query only, not the entire VCD.", annotations=READ_ONLY, structured_output=True)
 async def read_wave_observation(observation_id: str, offset: int = 0, limit: int = 80) -> dict[str, Any]:
     return await _call("read_wave_observation", observation_id, offset, limit)
@@ -235,7 +241,7 @@ async def run_check(
 @mcp.tool(
     description=(
         "Evaluate an edited RTL candidate, then choose accept, further edits or rollback. In trusted-case runs "
-        "accept retains a working baseline even after lint/simulation failure; final PASS requires the verifier. "
+        "accept requires all protected static gates to pass. Final PASS requires the verifier. "
         "Unchanged candidate evaluations are cached and the same run has a fixed cumulative patch budget."
     ),
     annotations=TRANSACTION,
@@ -272,7 +278,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _attach_local_client(listener_fd: int, ready_fd: int) -> None:
+def _attach_local_client(listener_fd: int, ready_fd: int) -> socket.socket:
     # The parent starts Codex only after this process has loaded the repair session.
     with socket.socket(fileno=listener_fd) as listener:
         try:
@@ -280,12 +286,10 @@ def _attach_local_client(listener_fd: int, ready_fd: int) -> None:
         finally:
             os.close(ready_fd)
         connection, _ = listener.accept()
-        with connection:
-            os.dup2(connection.fileno(), sys.stdin.fileno())
-            os.dup2(connection.fileno(), sys.stdout.fileno())
+        return connection
 
 
-async def _run_stdio() -> None:
+async def _run_stdio(client: socket.socket | None = None) -> None:
     """Run stdio without ``anyio.wrap_file``.
 
     The MCP 1.12 stdio helper can block forever while reading a pipe on
@@ -294,10 +298,15 @@ async def _run_stdio() -> None:
     in-memory message streams and protocol server.
     """
 
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    transport, _ = await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+    if client is None:
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
+        writer = None
+    else:
+        # A socket shared by stdin and stdout becomes nonblocking on both
+        # sides. Use a stream writer to keep large waveform replies intact.
+        reader, writer = await asyncio.open_connection(sock=client)
     incoming_send, incoming_receive = anyio.create_memory_object_stream(0)
     outgoing_send, outgoing_receive = anyio.create_memory_object_stream(0)
 
@@ -314,8 +323,12 @@ async def _run_stdio() -> None:
         async with outgoing_receive:
             async for session_message in outgoing_receive:
                 payload = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
-                sys.stdout.write(payload + "\n")
-                sys.stdout.flush()
+                if writer is None:
+                    sys.stdout.write(payload + "\n")
+                    sys.stdout.flush()
+                else:
+                    writer.write((payload + "\n").encode("utf-8"))
+                    await writer.drain()
 
     reader_task = asyncio.create_task(read_stdin())
     writer_task = asyncio.create_task(write_stdout())
@@ -332,7 +345,11 @@ async def _run_stdio() -> None:
         for task in (reader_task, writer_task, server_task):
             with suppress(asyncio.CancelledError):
                 await task
-        transport.close()
+        if writer is None:
+            transport.close()
+        else:
+            writer.close()
+            await writer.wait_closed()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -354,8 +371,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.listener_fd is not None or args.ready_fd is not None:
             if args.listener_fd is None or args.ready_fd is None:
                 raise ValueError("Local MCP startup requires both listener and readiness descriptors")
-            _attach_local_client(args.listener_fd, args.ready_fd)
-        asyncio.run(_run_stdio())
+            with _attach_local_client(args.listener_fd, args.ready_fd) as client:
+                asyncio.run(_run_stdio(client))
+        else:
+            asyncio.run(_run_stdio())
         return 0
     except Exception as exc:  # noqa: BLE001
         print(f"ZeroRepo RTL Debug MCP startup failed: {type(exc).__name__}: {exc}", file=sys.stderr)

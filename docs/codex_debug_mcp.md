@@ -37,13 +37,26 @@ and [Codex custom provider configuration](https://developers.openai.com/codex/co
 
 Readonly MCP calls are counted for experiment analysis but are not capped.
 For trusted-case system debug, `max_trials` is a fixed cumulative candidate
-budget for the run, capped at 30. Each edited candidate submitted to `evaluate`
-consumes one trial, including lint failures, timeouts and verifier errors.
+budget for the run, capped at 30 by default. For protected multi-module repository runs with
+`joint_interfaces`, static rejections use a separate counter capped at the
+same limit. Reaching either limit stops further evaluations. Candidates
+that pass the static gate consume a trial before verification, including
+timeouts and verifier errors. Other runs charge each edited candidate
+submitted to `evaluate`, including lint failures.
 Repeating evaluation of the unchanged current candidate reuses its cached
 result. No-change calls, reads, accept and rollback consume no trials. Resume,
 MCP restart and another invocation of the same run do not add budget. The last
 evaluated candidate can still be accepted or rolled back when the limit is
-reached. Old limits above 30 are capped without discarding historical counters.
+reached. Limits above 30 require an explicit repository extension.
+
+For a completed, failed native repository run that used every repair trial or reached the Codex repair timeout,
+use `resume --batch <batch> --run-ids <one-run-id> --max-repair-rounds <total>`
+after the batch scheduler exits. The count is cumulative. For example, a
+limit of 60 after 13 trials allows up to 47 additional evaluations. The
+extension retains the original attempt, accepted RTL, bound prompt, verifier,
+provider and session. The selected repository task receives an additional
+time allowance proportional to the added rounds, with a minimum of one
+configured Codex timeout per extension. After a timeout, the scheduler uses the previous launch’s actual trial rate and rounds up to whole timeout windows. Module limits remain capped at 30.
 `ZEROREPO_CODEX_MULTI_AGENT` can enable Codex subagents for an explicit
 experiment group; single-agent operation remains the default. The existing
 `ZEROREPO_RTL_DEBUG_*` and `ZEROREPO_CODEX_*` environment variables remain
@@ -77,6 +90,8 @@ The MCP server exposes exactly:
 - `record_debug_hypothesis`
 - `list_vcd_signals`
 - `probe_vcd`
+- `read_wave_observation`
+- `read_debug_evidence`
 - `run_check`
 - `validate_rtl_changes`
 - `get_debug_status`
@@ -86,8 +101,9 @@ evidence. The initial divergence is an advisory hint, not a required gate.
 Codex edits RTL with its native file tools. A non-empty edit must go through
 `validate_rtl_changes(action="evaluate")`. Codex may continue editing, explicitly
 `accept`, or `rollback`. In trusted-case runs, acceptance chooses a working
-baseline even if lint failed, functionality regressed, simulation timed out or
-the verifier was unavailable. No mismatch threshold, neutral-patch limit or
+baseline even if functionality regressed or simulation timed out. Protected
+contract violations block acceptance. Joint repair also requires successful lint.
+Other trusted-case runs may keep intermediate versions with lint errors. No mismatch threshold, neutral-patch limit or
 secondary acceptance judge controls this choice. Results expose
 `verification_status` (`pass`, `fail`, `unavailable`) and `metrics_available`.
 Without reliable functional evidence, `mismatch_count` is null and old waveform
@@ -95,6 +111,27 @@ values are unavailable; static tracing remains usable. Only the final parent
 verifier establishes PASS. Custom HDL acceptance and budgets remain unchanged.
 Dynamic evidence is revision-tagged, and evidence becomes stale as
 soon as the working RTL changes again.
+
+### Repository repair evidence and interface permissions
+
+The public system verification summary and MCP `metrics` retain every reported
+output, including explicit zero counts, plus its first failing time.
+`signal_mismatch_sum` counts all reported signal errors. The status line keeps
+`mismatch` for this sum and displays the testbench's `total_samples_mismatch`
+over `samples` separately. Each failing sample counts once in the latter even
+if several outputs differ. Missing sample totals and timestamps remain unknown.
+Older frozen snapshots with truncated summaries cannot recover omitted signals.
+
+A protected repository trace with `joint_interfaces=true` permits an internal
+port addition or width correction together with **all** parent instances in
+one candidate. Keep existing names, order and directions. Connect each revised
+pin to a driven direct net of matching width. The gate elaborates both trees,
+checks instance coverage and rejects new Verilator `UNOPTFLAT` paths. The
+public top declaration, fixed headers, module set and protected clock/reset
+events remain frozen. Review `contract_check.revised_ports`,
+`contract_check.new_combinational_loops` and `contract_check.issues`.
+The original planning trace remains historical evidence after acceptance.
+Use the accepted RTL for current bindings.
 
 Signal tracing defaults to `mode="step"`. Use `mode="cone"` for a bounded
 upstream subgraph (`max_depth=3`, `max_nodes=100`; hard limits 12 and 1000).
@@ -169,14 +206,19 @@ available. Three consecutive probes without new observations, hypothesis
 changes or path expansion add an evidence-reuse/frontier reminder without
 blocking the query.
 
-`probe_vcd(detail="auto")` keeps the original response in free mode and displays
-at most 12 representative rows in guided mode. `detail="summary"` explicitly
-selects this view in either mode. Per-signal change statistics describe the
+`probe_vcd(detail="auto")` and `detail="summary"` display at most 12
+representative rows in both free and guided modes. Per-signal change statistics describe the
 original returned rows, with source truncation stated separately.
-`detail="full"` retrieves the original rows up to `max_rows`; DUT/reference
-values remain accessible. Neither hypothesis recording nor a particular trace
+`detail="full"` retrieves the original rows up to `max_rows`, including DUT and
+reference values. Neither hypothesis recording nor a particular trace
 call is a prerequisite for evaluating or accepting a patch. A lower mismatch
 count alone does not establish a root cause.
+
+Use `read_wave_observation(observation_id, offset=0, limit=80)` to page through
+rows saved for the current revision. Pagination covers only the rows returned
+by the original probe. For larger diagnostic results, call
+`read_debug_evidence(evidence_id, offset=0, max_chars=12000)` and follow
+`next_offset` to retrieve subsequent pages.
 
 Paths, hypotheses, observations and progress use a private versioned sidecar,
 separate from artifact snapshots and original planning materials. Candidate

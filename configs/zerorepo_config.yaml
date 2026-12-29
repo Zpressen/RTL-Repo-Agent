@@ -7,7 +7,7 @@
 llm:
   stream: true
   stream_include_usage: true
-  model: "deepseek-v4-pro"
+  model: "deepseek-flash"
   max_tokens: 65536
   temperature: 0.6
   reasoning_effort: "high"
@@ -73,6 +73,34 @@ rtl_kg:
 # RTL Module Planner Configuration
 # ============================================================================
 rtl_module_planner:
+  # New RealBench module runs default to codex + adaptive_v2 (text only).
+  # Uncomment to enable native Stage 1–6 for repository runs as well.
+  runtime: codex
+  method: module_context_v1
+  # ChipVerilog-only route. RealBench and repository flows ignore this field.
+  module_mode: module_fast_v1
+  generation:
+    granularity: module  # one complete module per planning and generation operation
+    module_max_turns: 5  # bounded repairs in one persistent module workspace
+    module_turn_timeout_seconds: 900
+    allow_provisional_handoff: true
+    warning_policy: deterministic
+    context_budget_tokens: 24000
+    context_source_excerpt_chars: 2400
+  architecture:
+    co_locate_high_risk_handshakes: true
+  # repo_coordination: true  # New adaptive_v2 repo cases, independent of rtl_kg.
+  # For adaptive_v2 repository runs with rtl_kg enabled, select one strategy.
+  # knowledge_graph:
+  #   strategy: legacy  # legacy | retrieval | semantic
+  #   preload_limit: 8
+  #   query_limit: 30
+  #   max_trace_depth: 2
+  # native_runtime:
+  #   max_active_tasks: 1
+  #   max_fragments_per_dispatch: 8
+  #   max_attempts_per_task: 3
+  #   task_timeout_seconds: 1800
   artifacts:
     retention: compact  # compact: recovery + latest diagnostics; full: all traces
   retrieval_limits:
@@ -124,6 +152,10 @@ rtl_module_planner:
 # RTL Debug Configuration
 # ============================================================================
 rtl_debug:
+  # Repository-level native runs should route final compiler/interface errors
+  # through the Codex repair loop instead of stopping at the first verifier
+  # tool error.
+  enabled: true
   # "repo_react" uses the existing AgentScope debugger; "codex" starts the
   # task-scoped Codex Debug MCP backend.
   backend: "codex"

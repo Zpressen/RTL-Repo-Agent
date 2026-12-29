@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import re
 
+from zerorepo.rtl_impl.simulation_metrics import simulation_metrics
+
 
 def run_budget(descriptor, persisted=None):
     if descriptor.verification_backend != 'trusted_case':
@@ -25,6 +27,8 @@ def functional_result_available(output):
     text = str(value.get('stdout', '')) + '\n' + str(value.get('stderr', ''))
     if re.search(r'timeout|timed out|compilation failed|%Error|no .*summary found', text, re.I):
         return False
+    if simulation_metrics(str(value.get("stdout", "")))["total_samples_mismatch"] is not None:
+        return True
     return bool(re.search(r'\b(?:PASS|FAIL)\b|Hint:\s+Output\s+.+?\s+has\s+\d+\s+mismatches', text))
 
 

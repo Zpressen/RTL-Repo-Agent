@@ -1,5 +1,7 @@
 # 面向仓库级 RTL 的长程设计意图保持：自主骨架规划、契约辅助生成与规划依据修复
 
+> 本文保留早期论文选题、导师反馈和相关工作对比。旧代码可用 `git show 1f4be52:文件路径` 查询。文中 AES 历史工件未随仓库分发。当前实现见 [原生工作流](rtl-native-workflow.md)。
+
 > 本版根据导师的五点反馈与所附 GPT 分析，核对当前工作区代码、已有运行工件及相关论文。文中的“贡献”是候选研究主张，是否构成充分创新仍需对照实验支持。§2.6、§4.6 引用本地 AES 运行工件，其余例子为机制示意；历史工件不代表当前代码重新运行的结果。核对日期：2026-11-01。
 
 ## 0. 组织建议：保留统一问题，调整第三点的定位
@@ -227,7 +229,7 @@ endmodule
 
 ### 2.6 用仓库已有 AES 工件说明“自主决定什么、骨架长什么样”
 
-本地 [AES 解密划分记录](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/stage2_decomposition.json) 保存了同一份 **13 项责任、22 条依赖**上的三个候选：
+本地 AES 解密划分记录（历史工件 `stage2_decomposition.json`） 保存了同一份 **13 项责任、22 条依赖**上的三个候选：
 
 | 候选 | 模块数 | 跨模块依赖数 | 强耦合切分数 | 逻辑边界契约数 |
 | --- | --- | --- | --- | --- |
@@ -239,7 +241,7 @@ endmodule
 
 这个例子说明：规划并非“模块越多越好”，也并非“切分越少越好”。保持一个硬件模块的内部耦合，仍然可以通过代码块任务降低单次生成复杂度。
 
-选中的 `aes_inv_cipher_datapath` 具有 [Markdown 骨架](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/module_skeleton_docs/aes_inv_cipher_datapath.md)及 [JSON 导出](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/module_skeleton_json/aes_inv_cipher_datapath.json)，包含八个区域：
+选中的 `aes_inv_cipher_datapath` 具有 Markdown 骨架（历史工件 `aes_inv_cipher_datapath.md`）及 JSON 导出（历史工件 `aes_inv_cipher_datapath.json`），包含八个区域：
 
 ```mermaid
 flowchart TD
@@ -254,7 +256,7 @@ flowchart TD
     B5 --> B8["B8 最终输出捕获"]
 ```
 
-上图逐项对应 JSON 中的 `depends_on`，表达规划层块依赖，不是完整电路网表。骨架还保存“最终轮省略 InvMixColumns”“保持列优先字节映射”等模块不变量；[局部任务计划](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/module_plan_json/aes_inv_cipher_datapath.json)再把区域对应到具体 `target` 和 `spec_refs`。
+上图逐项对应 JSON 中的 `depends_on`，表达规划层块依赖，不是完整电路网表。骨架还保存“最终轮省略 InvMixColumns”“保持列优先字节映射”等模块不变量；局部任务计划（历史工件 `aes_inv_cipher_datapath.json`）再把区域对应到具体 `target` 和 `spec_refs`。
 
 向导师展示时，建议并排放三张图：候选划分对比、选中模块的八块骨架、某个块的任务与片段契约。这样可以直接展示架构选择、计划表示和局部执行的区别。
 
@@ -418,11 +420,11 @@ flowchart TD
 
 同一 AES 工件提供了比假设 FIFO 更直接的研究动机：
 
-1. [骨架 JSON](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/module_skeleton_json/aes_inv_cipher_datapath.json)将 B1 标为 `decl`，其行为覆盖层写明 `Declaration only; no update semantics.`。
-2. [任务计划](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/module_plan_json/aes_inv_cipher_datapath.json)给 B1 的描述又包含 `with reset-to-zero semantics`。这使“声明状态”与“实现状态复位”之间出现歧义。
-3. [B1 生成片段](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/workspace/fragments/aes_inv_cipher_datapath_fragments.v)除了声明，还生成时序复位块，写入 `text_in_r`、`sa00`—`sa33`、`text_out_r`。
-4. [片段契约](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/workspace/fragments/aes_inv_cipher_datapath_contracts.json)也报告这些写入，并假设合并器会将它们与其他块的正常更新逻辑合并。B2、B7、B8 同时分别承担这些状态的更新。
-5. [合并报告](../rtl_outputs/aes_inv_cipher_system_hard/.zerorepo/module_planner/outputs/merge_reports/aes_inv_cipher_datapath_merge_report.json)记录了对应的多 writer 提示；报告中的静态检查为 pass、lint 为通过，最终 `signal_ownership` 将这些状态分别关联到实际驱动块。
+1. 骨架 JSON（历史工件 `aes_inv_cipher_datapath.json`）将 B1 标为 `decl`，其行为覆盖层写明 `Declaration only; no update semantics.`。
+2. 任务计划（历史工件 `aes_inv_cipher_datapath.json`）给 B1 的描述又包含 `with reset-to-zero semantics`。这使“声明状态”与“实现状态复位”之间出现歧义。
+3. B1 生成片段（历史工件 `aes_inv_cipher_datapath_fragments.v`）除了声明，还生成时序复位块，写入 `text_in_r`、`sa00`—`sa33`、`text_out_r`。
+4. 片段契约（历史工件 `aes_inv_cipher_datapath_contracts.json`）也报告这些写入，并假设合并器会将它们与其他块的正常更新逻辑合并。B2、B7、B8 同时分别承担这些状态的更新。
+5. 合并报告（历史工件 `aes_inv_cipher_datapath_merge_report.json`）记录了对应的多 writer 提示；报告中的静态检查为 pass、lint 为通过，最终 `signal_ownership` 将这些状态分别关联到实际驱动块。
 
 这条记录说明：**实现契约可以如实报告代码做了什么，却仍不足以保证它遵守骨架分配的责任。** 当前流程可以把协调工作留给合并器；若要声称分层约束已经限制局部生成，还需检查下层实现相对于上层预期是否越界。
 
@@ -626,15 +628,15 @@ H1 的内部清单检查只能验证相对抽取清单的覆盖，仍需独立�
 
 | 机制 | 代码位置 | 支持的描述 |
 | --- | --- | --- |
-| 责任、耦合与边界契约 | [stage2_decomposition.py](../zerorepo/rtl_impl/module_planner/schemas/stage2_decomposition.py) | 责任状态归属、依赖强度、候选责任映射及逻辑边界信息 |
+| 责任、耦合与边界契约 | stage2_decomposition.py（`1f4be52:zerorepo/rtl_impl/module_planner/schemas/stage2_decomposition.py`） | 责任状态归属、依赖强度、候选责任映射及逻辑边界信息 |
 | 自主候选选择 | [stage2_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage2_agent.py) | 同一责任基线上的三类候选、致命检查、风险与顺序交换排序 |
-| 仓库骨架 | [repo_skeleton.py](../zerorepo/rtl_impl/module_planner/schemas/repo_skeleton.py) | 模块、层次、文件、全局约定和生成顺序 |
-| 模块骨架及行为层 | [module_skeleton.py](../zerorepo/rtl_impl/module_planner/schemas/module_skeleton.py)、[Stage3 prompt](../zerorepo/rtl_impl/module_planner/prompts/stage3_module_skeleton.py) | 模块框架、结构块、行为覆盖层与决策记录；原始产物为 Markdown |
+| 仓库骨架 | repo_skeleton.py（`1f4be52:zerorepo/rtl_impl/module_planner/schemas/repo_skeleton.py`） | 模块、层次、文件、全局约定和生成顺序 |
+| 模块骨架及行为层 | module_skeleton.py（`1f4be52:zerorepo/rtl_impl/module_planner/schemas/module_skeleton.py`）、Stage3 prompt（`1f4be52:zerorepo/rtl_impl/module_planner/prompts/stage3_module_skeleton.py`） | 模块框架、结构块、行为覆盖层与决策记录；原始产物为 Markdown |
 | 块级行为参与检索 | [block_spec_retriever.py](../zerorepo/rtl_impl/retrieval_agent/block_spec_retriever.py) | 块结构与对应 overlay 参与规格选择 |
-| 任务与来源绑定 | [stage4_module_plan_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage4_module_plan_agent.py)、[codegen_plan.py](../zerorepo/rtl_impl/module_planner/schemas/codegen_plan.py) | 任务与骨架区域、规格引用保持对应 |
-| 片段及契约联合生成 | [stage5_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage5_agent.py)、[Stage5 prompt](../zerorepo/rtl_impl/module_planner/prompts/stage5_subtask_codegen.py) | 显式契约、身份检查、部分明显赋值目标一致性检查 |
-| 生成上下文边界 | [stage5_sources.py](../zerorepo/rtl_impl/module_planner/utils/stage5_sources.py)、[planning_graph.py](../zerorepo/rtl_impl/kg_agent/planning_graph.py) | 紧凑规划上下文与接口；不应据此宣称完整行为覆盖层进入生成 prompt |
-| 合并上下文与检查 | [stage6_merge_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage6_merge_agent.py)、[stage6_semantic_merge.py](../zerorepo/rtl_impl/module_planner/agents/stage6_semantic_merge.py) | 模块框架、任务、规格、片段契约和依赖上下文；语义合并路径提供写冲突提示及静态检查 |
+| 任务与来源绑定 | [stage4_module_plan_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage4_module_plan_agent.py)、codegen_plan.py（`1f4be52:zerorepo/rtl_impl/module_planner/schemas/codegen_plan.py`） | 任务与骨架区域、规格引用保持对应 |
+| 片段及契约联合生成 | [stage5_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage5_agent.py)、Stage5 prompt（`1f4be52:zerorepo/rtl_impl/module_planner/prompts/stage5_subtask_codegen.py`） | 显式契约、身份检查、部分明显赋值目标一致性检查 |
+| 生成上下文边界 | stage5_sources.py（`1f4be52:zerorepo/rtl_impl/module_planner/utils/stage5_sources.py`）、[planning_graph.py](../zerorepo/rtl_impl/kg_agent/planning_graph.py) | 紧凑规划上下文与接口；不应据此宣称完整行为覆盖层进入生成 prompt |
+| 合并上下文与检查 | [stage6_merge_agent.py](../zerorepo/rtl_impl/module_planner/agents/stage6_merge_agent.py)、stage6_semantic_merge.py（`1f4be52:zerorepo/rtl_impl/module_planner/agents/stage6_semantic_merge.py`） | 模块框架、任务、规格、片段契约和依赖上下文；语义合并路径提供写冲突提示及静态检查 |
 | 规划语义恢复与纠错记录 | [repo_react/tools.py](../zerorepo/rtl_impl/repo_react/tools.py) | `read_module_semantics()` 可取回相关规格／骨架／任务；`record_correction()` 主要记录纠错工件 |
 | 结构化工件受限修补 | [local_repair.py](../zerorepo/rtl_impl/module_planner/utils/local_repair.py) | 限定修补范围并尽量保留未涉及内容 |
 | 调试版本证据 | [codex_debug/session.py](../zerorepo/rtl_impl/codex_debug/session.py) | 候选、工作区与接受基线的区分；不能泛化为所有后端的同一策略 |

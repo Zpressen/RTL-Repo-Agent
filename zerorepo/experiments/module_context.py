@@ -24,6 +24,24 @@ def load_context(path: Path) -> dict:
     return context
 
 
+def descriptor_has_module_boundary(descriptor: str | Path | None) -> bool:
+    """Return whether a frozen descriptor belongs to a module-scoped task.
+
+    Repository tasks also carry ``ZEROREPO_RTL_MODULE_DESCRIPTOR`` for frozen
+    headers and reference isolation.  That environment variable alone must
+    not route repository lint through the module RealBench simulator.
+    """
+    if not descriptor:
+        return False
+    try:
+        desc = read_json(Path(descriptor).expanduser())
+        snapshot = desc.get("snapshot") if isinstance(desc, dict) else None
+        context = read_json(Path(snapshot) / "task_context.json") if snapshot else None
+        return isinstance(context, dict) and context.get("task_level") == "module"
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def instruction(context: dict) -> str:
     if not context:
         return ""

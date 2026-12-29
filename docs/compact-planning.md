@@ -1,5 +1,7 @@
 # 精简规划
 
+> 本文记录 `planning_compact_v1` 至 `planning_compact_v3` 的历史实现与审计数据。新建 RealBench 模块任务默认使用 [原生工作流](rtl-native-workflow.md) 的 `adaptive_v2`。两套流程都可能记录 `module_flow_v2`，请同时核对批次的 `planning_version` 和运行记录的 `native_method`。
+
 ## module_flow_v2
 
 `--rtl-flow module` 的新批次会记录 `module_flow_v2`。Stage1 仅从目标模块规格和图片提取行为需求。框架附录和共享配置继续保存在原始快照中，模型按需获取。Stage2 由程序建立单目标记录，Stage3 同时完成共享声明和功能分块，Stage2 职责工件从校验通过的块派生。
@@ -86,26 +88,25 @@ RealBench 继续使用原 TB、固定依赖、宏配置、跨进程单编译锁�
 
 逐项成本数据（本地生成：`compact-planning-cost-audit.json`） 把历史实际 usage 与离线投影分开。规范化旧产物的缩减幅度不能当成模型输出 token 或账单降幅；尤其旧 Stage4 仓库任务原本就不调用模型，它的巨大合同副本主要增加下游输入。实际新 token 和费用只有正式新实验后才能测量。本次没有付费模型调用。
 
+## 读取旧版压缩工件
+
+带有 `artifact_storage: rtl_shared_json_v1` 标记的任务可能在 JSON 文件中共享重复值。用 [read_artifact](../zerorepo/rtl_impl/compact_artifacts.py) 读取，它会恢复逻辑对象并检查引用和校验值。旧版 Stage 5 的检查点可能引用独立保存的片段和合同，恢复时需保留对应目录。
+
 ## 历史批次续跑
 
-修改前的实际工作树（含未提交代码）已冻结在 `.legacy_runtimes/pre_compact_20261121T114921Z/`。`manifest.json` 记录 447 个运行文件及 SHA-256，排除模型配置、凭据、数据集、虚拟环境和实验输出；旧实现、提示词与工具保存在冻结目录。旧测试另有独立清单。
+先核对 `_batches/<批次ID>/manifest.json` 里的 `planning_version`、`planner_runtime` 和 `rtl_flow_version`。在仓库根目录执行以下命令，检查可恢复的运行和阶段。
 
 ```bash
-.legacy_runtimes/pre_compact_20261121T114921Z/resume.sh \
-  --batch rtl_experiments/_batches/<旧批次ID> --dry-run
-
-# 检查续跑列表后，去掉 --dry-run 才真正恢复旧批次。
+python scripts/run_rtl_experiments.py resume --batch "$BATCH" --dry-run
 ```
 
-入口先核验冻结文件哈希，再用该批次原有的脱敏配置启动旧版代码。仅从当前配置取得凭据并通过环境变量传递，不把密钥写进快照。也可加 `--credentials-config <配置路径>`。旧批次的原流程、原 attempt、未完成项、并发限制、已用预算保持原义。
-
-新版的普通 `resume/retry` 拒绝旧 ZeroRepo 批次；新版 `watch/status` 读取旧结果时不重写汇总。Codex/CC 的原生 adapter 不切换规划流程。已有新版本批次沿用普通 `resume --batch ...`，不得手工改版本或清空预算。
+检查通过后去掉 `--dry-run` 即可续跑。遇到协议不兼容时，使用与批次匹配的冻结运行时。历史运行时和实验工件在本地单独保存。支持的旧版升级范围见 [版本检查](../zerorepo/rtl_impl/planning_version.py) 和 [升级逻辑](../zerorepo/experiments/planner_upgrade.py)。不要手动改写版本号或重置已用预算。
 
 ## 离线回归
 
 `tests/test_compact_planning.py` 验证原 Stage Agent 链路、架构比较、接口、常量/时钟、驱动冲突、局部纠错、工具、KG、分块与 debug 恢复。保留通用实验框架、15 轮预算、验证分类、最终复验、波形和请求时限测试。
 
-旧义务/合同/全覆盖门控及旧阶段 DTO 的测试迁到 `tests/legacy_planning/legacy_*.py`，仅适用于冻结旧版，不与新类型混跑。它们也以原名称保存在冻结目录中，未丢弃历史测试。替代关系及移除代码清单见 [退役清单](compact-planning-retired-files.json)，字段去向见 [字段审计](compact-planning-fields.md)。
+旧义务/合同/全覆盖门控及旧阶段 DTO 的测试迁到 `tests/legacy_planning/legacy_*.py`，仅适用于冻结旧版，不与新类型混跑。替代关系及移除代码清单见 [退役清单](compact-planning-retired-files.json)，字段去向见 [字段审计](compact-planning-fields.md)。
 
 ```bash
 python -m pytest -q tests/test_compact_planning.py tests/test_rtl_experiments.py \

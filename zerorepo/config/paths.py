@@ -17,6 +17,15 @@ def realbench_root() -> Path:
     return next((root for root in candidates if (root / "benchmark_info.py").is_file()), candidates[0])
 
 
+def chipverilog_root() -> Path:
+    """Locate the external ChipVerilog checkout without copying it into a run."""
+    override = os.environ.get("CHIPVERILOG_ROOT")
+    if override:
+        return Path(override).expanduser().resolve()
+    candidates = (REPO_ROOT.parent / "ChipVerilog", Path.home() / "ChipVerilog")
+    return next((root for root in candidates if (root / "Src").is_dir()), candidates[0])
+
+
 def verilator_bin(configured: str = "") -> str:
     """Explicit configuration wins over PATH and legacy per-user installs."""
     configured = configured or os.environ.get("ZEROREPO_RTL_DEBUG_TOOLCHAIN_BIN", "")

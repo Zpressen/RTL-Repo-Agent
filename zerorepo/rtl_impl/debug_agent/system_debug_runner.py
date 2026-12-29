@@ -329,6 +329,7 @@ class SystemDebugRunner:
         candidate_root: Path | None = None,
         initial_evidence: Path | None = None,
         require_codex_resume: bool = False,
+        force_repair: bool = False,
     ) -> SystemDebugResult:
         planner_top_module = str(top_module or "").strip()
         runtime_top_module = planner_top_module
@@ -447,7 +448,7 @@ class SystemDebugRunner:
                         status="error", workdir=str(workdir), generated_dir=str(generated_dir),
                         verify_dir=str(verify_dir), verify_script=str(verify_script),
                         sim_output_path=str(initial_sim_path), reason="Module verification environment error: " + module_evaluation.get("message", ""))
-            if is_pass:
+            if is_pass and not force_repair:
                 return SystemDebugResult(
                     top_module=runtime_top_module,
                     planner_top_module=planner_top_module,
@@ -464,7 +465,7 @@ class SystemDebugRunner:
 
             if self.logger is not None:
                 self.logger.info(
-                    "[rtl_system_debug] Top simulation failed for %s; starting repo-scope debug: %s",
+                    "[rtl_system_debug] Candidate for %s requires repair; starting repo-scope debug: %s",
                     runtime_top_module,
                     self._summarize_command_result(sim_output),
                 )
@@ -1036,7 +1037,9 @@ class SystemDebugRunner:
         final_wave = private_root / "final_verify" / "wave.vcd"
         if final_wave.is_file():
             shutil.copyfile(final_wave, workdir / "wave.vcd")
-        if result.status == 'error':
+        if result.status == 'error' and not (
+                getattr(task, "retain_candidate_on_debug_timeout", False)
+                and result.reason.startswith("Codex debug run timed out")):
             from zerorepo.rtl_impl.planning_version import PlanningEnvironmentError
             raise PlanningEnvironmentError('Codex debug delivery interrupted; accepted RTL retained: ' + result.reason)
         return bool(result.is_pass), max(0, int(result.patch_attempts) - descriptor.validation_trial_offset)

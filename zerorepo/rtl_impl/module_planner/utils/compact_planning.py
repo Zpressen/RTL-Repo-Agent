@@ -139,6 +139,15 @@ class SourceIndex:
         for sid in dict.fromkeys(refs):
             loc = self.sections.get(sid)
             if loc is None:
+                # Coordination may qualify a frozen source ID with a module
+                # scope, for example ``ifu:S12`` or ``S12@ifu``.  The source
+                # index is repository-wide, so the unqualified evidence ID is
+                # the canonical lookup key.
+                aliases = [str(sid).split(":", 1)[-1], str(sid).split("@", 1)[0]]
+                alias = next((candidate for candidate in aliases if candidate in self.sections), None)
+                if alias:
+                    loc = self.sections[alias]
+            if loc is None:
                 image = next((i for i in self.manifest['images'] if i['id'] == sid), None)
                 if image:
                     result[sid] = {'image': sid}
@@ -214,9 +223,59 @@ def architecture_issues(architecture, *, top, requirements, forbidden=()):
     return issues
 
 
+_HANDSHAKE_TERMS = re.compile(
+    r"(?i)(?:same[- ]cycle\s+(?:replacement|clearing|priority|transfer)|"
+    r"execution[- ]facing\s+holding|valid(?:ity)?\s+state|"
+    r"flush(?:ing|es)?\s+.*(?:clear|suppress|discard)|"
+    r"replay\s+.*(?:suppress|discard)|stall\s+.*(?:hold|stable))"
+)
+
+
+def coupled_handshake_edges(edges):
+    """Return bidirectional protocol pairs whose timing should stay co-located.
+
+    A pair is high risk when both directions carry ready/valid or state-clearing
+    behavior. Splitting such a pair creates a combinational timing loop or makes
+    one side own a state transition that the other side must observe in the same
+    cycle. The caller can use this as an architecture review gate.
+    """
+    rows = list(edges or ())
+    result = []
+    for left in rows:
+        for right in rows:
+            if left is right:
+                continue
+            if left.get("producer") != right.get("consumer") or left.get("consumer") != right.get("producer"):
+                continue
+            key = tuple(sorted((left.get("producer", ""), left.get("consumer", ""))))
+            if any(tuple(item[0]) == key for item in result):
+                continue
+            text = " ".join(str(left.get(field, "")) + " " + str(right.get(field, ""))
+                            for field in ("signal", "split_condition"))
+            if _HANDSHAKE_TERMS.search(text):
+                result.append((key, left, right))
+    return result
+
+
+def diff_marker_lines(text):
+    """Find unified-diff markers accidentally copied into RTL planning text."""
+    if not isinstance(text, str):
+        return []
+    return [index for index, line in enumerate(text.splitlines(), 1)
+            if re.match(r"^[+-][ \t]+", line)]
+
+
 def skeleton_issues(skeleton, *, name, requirement_ids, interface="", repair_shared_declarations=False):
     from zerorepo.rtl_impl.port_contracts import ansi_module_ports
     issues = []
+    if markers := diff_marker_lines(skeleton.header):
+        issues.append(Issue(("header",),
+                            "Header contains unified-diff markers on lines "
+                            f"{markers}. Return the complete header text without leading '+' or '-' patch markers."))
+    if markers := diff_marker_lines(skeleton.declarations):
+        issues.append(Issue(("declarations",),
+                            "Shared declarations contain unified-diff markers on lines "
+                            f"{markers}. Return declarations without patch markers."))
     frame = skeleton.header + "\n" + skeleton.declarations + "\nendmodule\n"
     declared = re.findall(r"\bmodule\s+([\w$]+)", skeleton.header)
     if declared != [name] or re.search(r"\bendmodule\b", skeleton.header):
@@ -281,7 +340,8 @@ def skeleton_issues(skeleton, *, name, requirement_ids, interface="", repair_sha
         if len(uses) == 1:
             index = next(iter(uses))
             issues.append(Issue(("blocks", index), f"Shared signal {signal} is undeclared; "
-                                "remove it from the block boundary if it is private or a typo"))
+                                "if private or a typo, remove it from reads, writes, required_reads "
+                                "and required_writes wherever it appears"))
             continue
         readers = ', '.join(blocks[i].id for i in sorted(uses) if signal in blocks[i].reads)
         writers = ', '.join(blocks[i].id for i in sorted(uses) if signal in blocks[i].writes)
@@ -321,7 +381,9 @@ def repair_scope(candidate, issues):
         path = issue.path
         target = path[:1]
         for index, part in enumerate(path):
-            if isinstance(part, int) and path[index-1] in {'candidates', 'modules', 'blocks', 'requirements', 'responsibilities'}:
+            if isinstance(part, int) and path[index-1] in {
+                'candidates', 'modules', 'blocks', 'requirements', 'responsibilities', 'obligations',
+            }:
                 target = path[:index+1]
         if not target or not isinstance(candidate, dict):
             return [()]  # A missing top-level key has no existing entity to preserve.
@@ -649,3 +711,22 @@ def request(agent, model, context, *, operation, module="", validate=None, repai
                 return parsed
         raise PlanningBudgetExceeded("Compact planning budget exhausted; accepted entities and request ledger retained",
                                      stage=agent.stage_name, module=module, operation=operation)
+
+
+def group_fragments(ordered, obligation_members, limit):
+    """Split the stable topological order at boundaries with minimal shared obligations."""
+    groups = []
+    pending = list(ordered)
+    while pending:
+        if len(pending) <= limit:
+            groups.append(pending)
+            break
+
+        def boundary_cost(size):
+            left, right = set(pending[:size]), set(pending[size:])
+            return sum(bool(members & left and members & right) for members in obligation_members), -size
+
+        size = min(range(1, limit + 1), key=boundary_cost)
+        groups.append(pending[:size])
+        pending = pending[size:]
+    return groups

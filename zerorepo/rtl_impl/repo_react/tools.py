@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from zerorepo.rtl_impl.simulation_metrics import simulation_metrics
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout, artifact_path, artifact_dir
 
 import asyncio
@@ -42,21 +43,6 @@ try:
     from vcdvcd import VCDVCD  # type: ignore[import-not-found]
 except Exception:  # noqa: BLE001
     VCDVCD = None  # type: ignore[assignment]
-
-
-_FAIL_TIME_HINT_RE = re.compile(
-    r"Hint:\s+Output\s+(?:'[^']+'|[A-Za-z_][A-Za-z0-9_$]*)(?:\s+signal)?\s+has\s+\d+\s+mismatches\.\s+First(?:\s+mismatch\s+occurred)?\s+at\s+time\s+(?P<t>\d+)\b",
-    re.IGNORECASE | re.MULTILINE,
-)
-_FAIL_TIME_FAILED_RE = re.compile(
-    r"SIMULATION FAILED - \d+\s+MISMATCHES DETECTED.*FIRST AT TIME\s+(?P<t>\d+)",
-    re.IGNORECASE,
-)
-_SIM_HINT_RE = re.compile(
-    r"Hint:\s+Output\s+(?:'(?P<quoted_sig>[^']+)'|(?P<bare_sig>[A-Za-z_][A-Za-z0-9_$]*)(?:\s+signal)?)\s+has\s+(?P<count>\d+)\s+mismatches\.\s+First(?:\s+mismatch\s+occurred)?\s+at\s+time\s+(?P<time>\d+)\b",
-    re.IGNORECASE,
-)
-_SIM_TOTAL_RE = re.compile(r"Mismatches:\s+(?P<count>\d+)\s+in\s+(?P<samples>\d+)\s+samples")
 
 
 STAGE_ARTIFACTS = {
@@ -197,43 +183,12 @@ def _budget_json_items(items: list[Any], *, max_chars: int) -> tuple[list[Any], 
 
 
 def _extract_first_fail_time(sim_log_json: str) -> int | None:
-    try:
-        obj = json.loads(sim_log_json)
-    except Exception:  # noqa: BLE001
-        return None
-    stdout = str(obj.get("stdout") or obj.get("diagnostic_excerpt") or "")
-    times = [int(m.group("t")) for m in _FAIL_TIME_HINT_RE.finditer(stdout)]
-    if times:
-        return min(times)
-    m = _FAIL_TIME_FAILED_RE.search(stdout)
-    if not m:
-        return None
-    return int(m.group("t"))
+    return _parse_sim_metrics(sim_log_json)["first_fail_time"]
 
 
 def _parse_sim_metrics(sim_log_json: str | None) -> dict[str, Any]:
-    if not sim_log_json:
-        return {"total_samples_mismatch": None, "samples": None, "per_signal": {}}
-    try:
-        obj = json.loads(sim_log_json)
-    except Exception:  # noqa: BLE001
-        obj = {}
-    stdout = str(obj.get("stdout") or obj.get("diagnostic_excerpt") or sim_log_json)
-    per_signal: dict[str, dict[str, int]] = {}
-    for match in _SIM_HINT_RE.finditer(stdout):
-        sig = (match.group("quoted_sig") or match.group("bare_sig") or "").strip()
-        if not sig:
-            continue
-        per_signal[sig] = {
-            "count": int(match.group("count")),
-            "first_time": int(match.group("time")),
-        }
-    total_match = _SIM_TOTAL_RE.search(stdout)
-    return {
-        "total_samples_mismatch": int(total_match.group("count")) if total_match else None,
-        "samples": int(total_match.group("samples")) if total_match else None,
-        "per_signal": per_signal,
-    }
+    obj = _json_attrs(sim_log_json)
+    return simulation_metrics(str(obj.get("stdout") or obj.get("diagnostic_excerpt") or obj.get("raw") or ""))
 
 
 def _metric_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
@@ -247,9 +202,9 @@ def _metric_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, An
         a = after_signals.get(sig) or {}
         b_count = b.get("count")
         a_count = a.get("count")
-        if b_count is None and isinstance(a_count, int):
+        if b_count is None and isinstance(a_count, int) and before_total is not None:
             b_count = 0
-        if a_count is None and isinstance(b_count, int):
+        if a_count is None and isinstance(b_count, int) and after_total is not None:
             a_count = 0
         direction = "unknown"
         if isinstance(b_count, int) and isinstance(a_count, int):
@@ -3029,7 +2984,8 @@ class RepoReActTools:
             self.state.dynamic_evidence_available = dynamic_evidence_available(sim_output, self.state.input.debug_workdir / 'wave.vcd')
             sim_path = self.state.input.debug_workdir / "debug_sim_output.json"
             sim_path.write_text(sim_output, encoding="utf-8")
-            first_fail = _extract_first_fail_time(sim_output)
+            metrics = _parse_sim_metrics(sim_output)
+            first_fail = metrics["first_fail_time"]
             self.state.last_sim = SimSnapshot(
                 is_pass=bool(is_pass),
                 mismatch_count=int(mismatch_count),
@@ -3048,6 +3004,7 @@ class RepoReActTools:
                 "is_pass": bool(is_pass),
                 "mismatch_count": int(mismatch_count),
                 "first_fail_time": first_fail,
+                "metrics": metrics,
                 "sim_output_path": str(sim_path),
                 "sim_output_excerpt": _summarize_command_json(sim_output),
                 "trace_summary": trace_summary,

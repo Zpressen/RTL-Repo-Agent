@@ -9,8 +9,9 @@ _syntax=ContextVar('rtl_scoped_syntax_checker',default=None)
 def active_syntax_checker():
     checker=_syntax.get()
     if checker is None and os.environ.get('ZEROREPO_RTL_MODULE_DESCRIPTOR'):
-        from zerorepo.experiments.module_context import syntax_checker
-        checker=syntax_checker
+        from zerorepo.experiments.module_context import descriptor_has_module_boundary, syntax_checker
+        if descriptor_has_module_boundary(os.environ.get('ZEROREPO_RTL_MODULE_DESCRIPTOR')):
+            checker=syntax_checker
     if checker is None and os.environ.get('ZEROREPO_WORKBENCH_JOB')=='1':
         raise RuntimeError('Custom HDL requires a verification context; host fallback is forbidden')
     return checker

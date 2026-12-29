@@ -258,3 +258,42 @@ def test_memory_snapshot_binding_changes_archive_previous_session(run_descriptor
     path.write_text(json.dumps(value))
     assert history.select({'source':'unchanged','memory_snapshot_sha256':'2'*64},generated) is None
     assert next((history.workdir/'history').iterdir()).is_dir()
+
+
+def test_stall_switches_thread_once_and_preserves_case(run_descriptor, tmp_path, monkeypatch):
+    from zerorepo.rtl_impl.codex_debug import progress
+    verifier = tmp_path / "verify.py"
+    _write_parent_verifier(verifier)
+    root = tmp_path / "workspace"
+    state = root / "plan/state"
+    (state / "native").mkdir(parents=True)
+    marker = state / "planning_version.json"
+    marker.write_text('{"coordination_version":1}')
+    policy = state / "native/policy.json"
+    policy.write_text('{"method":"adaptive_v2"}')
+    d = run_descriptor.model_copy(update={"verify_script": verifier, "planning_output_root": root})
+    assert not progress.enabled(d)
+    marker.write_text('{"coordination_version":2}')
+    policy.write_text('{"method":"adaptive_v2","evidence_debug":false}')
+    assert not progress.enabled(d)
+    policy.write_text('{"method":"adaptive_v2"}')
+    assert progress.enabled(d)
+    runner = CodexDebugRunner(timeout=30)
+    calls = []
+
+    def process(command, **kwargs):
+        current = json.loads((d.private_root / "run_descriptor.json").read_text())
+        assert current["run_id"] == d.run_id and current["max_validation_trials"] == d.max_validation_trials
+        calls.append(command)
+        assert len(calls) <= 8
+        thread = "one" if len(calls) < 5 else "two"
+        assert ("resume" in command[:3]) == (len(calls) not in (1, 5))
+        return 0, False, json.dumps(dict(type="thread.started", thread_id=thread)) + "\n", ""
+
+    monkeypatch.setattr(runner, "_run_process", process)
+    result = runner.run(d)
+    assert "stalled" in result.reason and not result.is_pass
+    assert result.patch_attempts == 0 and len(calls) == 8
+    assert progress.load(d)[1]["switches"] == 1
+    assert d.top_rtl.read_text() == INITIAL_RTL
+    assert "redirect" in calls[2][-1] and "restart" in calls[4][-1]

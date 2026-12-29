@@ -165,7 +165,7 @@ def interface_contract_errors(
     return errors
 
 
-def _extract_ports_from_markdown_tables(section: str) -> List[MarkdownPort]:
+def _extract_ports_from_markdown_tables(section: str, *, keep_duplicates=False) -> List[MarkdownPort]:
     lines = section.splitlines()
     ports: list[MarkdownPort] = []
     index = 0
@@ -196,6 +196,8 @@ def _extract_ports_from_markdown_tables(section: str) -> List[MarkdownPort]:
             if _IDENTIFIER_RE.fullmatch(name) and direction in {"input", "output", "inout"} and width:
                 ports.append(MarkdownPort(name=name, direction=direction, width=width))
             index += 1
+    if keep_duplicates:
+        return ports
     deduped: list[MarkdownPort] = []
     seen: set[str] = set()
     for port in ports:
@@ -257,3 +259,20 @@ def _coerce_port(value: Any) -> MarkdownPort:
         direction=normalize_direction(getter("direction", getter("dir", ""))),
         width=normalize_width(getter("width", getter("width_expr", "1"))),
     )
+
+
+def specification_ports(documents: Iterable[str]) -> tuple[list[MarkdownPort], list[str]]:
+    """Read authoritative top-level tables and identify conflicting declarations."""
+    ports = {}
+    locations = {}
+    issues = []
+    for index, text in enumerate(documents, 1):
+        for section in split_markdown_sections(text):
+            for port in _extract_ports_from_markdown_tables(section, keep_duplicates=True):
+                location = f"document {index}: {section.splitlines()[0][:100]}"
+                if port.name in ports and ports[port.name] != port:
+                    issues.append(f"Conflicting declarations for {port.name} in {locations[port.name]} and {location}")
+                else:
+                    ports[port.name] = port
+                    locations[port.name] = location
+    return list(ports.values()), issues

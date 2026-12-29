@@ -1,0 +1,15 @@
+任务,叶模块,责任,相关依赖数,预载命中数,优先相关依赖时的容量上限,预载命中依赖,未预载的相关依赖,接口规划调用,整模块派发数,提供相邻模块接口的派发数,Stage5额外图谱查询,其中空结果
+e203_ifu,e203_ifu_pcctrl,U1 U2,10,6,8,U1→U2/flush_req_real U1→U5/flush_clr_valid U2→U1/outstanding_status U2→U6/fetch_request U2→U8/sys_fetch_req U3→U2/dec_rv32,U4→U2/prediction_operands U4→U2/prediction_wait U5→U2/ir_input_ready U8→U2/sys_fetch_ready,6b4c6bc4cec743429ece94505bdc66eb,1,0,4,4
+e203_ifu,e203_ifu_frontend,U3 U4,8,2,8,U3→U2/dec_rv32 U3→U4/decode_bus,U3→U5/decode_meta U4→U2/prediction_operands U4→U2/prediction_wait U4→U5/muldiv_b2b U4→U5/prdt_taken U5→U4/ir_valid,ed2cc1f64a2540f7a54b3e9c81724fd1,1,0,3,3
+e203_ifu,e203_ifu_irhold,U5,8,1,8,U1→U5/flush_clr_valid,U3→U5/decode_meta U4→U5/muldiv_b2b U4→U5/prdt_taken U5→U10/exec_if U5→U2/ir_input_ready U5→U4/ir_valid U9→U5/complete_instr,c398b1a172704e8297cf6d51c61dedab,1,0,0,0
+e203_ifu,e203_ifu_mempath,U6 U7,5,1,5,U2→U6/fetch_request,U6→U8/access_plan U7→U9/complete_response U8→U7/aligned_response U8→U7/leftover_load,971eb45b3181450eac59b6527d815b75,1,0,3,3
+e203_ifu,e203_ifu_rsp,U9,2,0,2,,U7→U9/complete_response U9→U5/complete_instr,f7df7556a14a4ba2855cdd6045e2ad35,1,0,0,0
+sdc_controller,wb_slave_regfile,U1,7,0,7,,U1→U11/clock_divider_value U1→U12/interrupt_outputs U1→U2/cmd_config_regs U1→U4/bd_host_write U1→U5/transfer_config_and_status U2→U1/cmd_status_update U5→U1/data_status_update,128374d7e9aa4b1db7979c6c189310cf,1,0,14,9
+sdc_controller,cmd_controller,U2,9,1,8,U12→U2/cmd_reset_and_srst,U1→U2/cmd_config_regs U2→U1/cmd_status_update U2→U3/cmd_content_and_settings U2→U3/cmd_req U2→U5/cmd_issue_grant U3→U2/cmd_ack U3→U2/cmd_status_and_response U5→U2/desc_cmd_issue_req,313ee48d567e42749277355a8540362d,2,0,0,0
+sdc_controller,cmd_serial,U3,6,2,6,U11→U3/sd_clk U12→U3/cmd_reset_sd,U2→U3/cmd_content_and_settings U2→U3/cmd_req U3→U2/cmd_ack U3→U2/cmd_status_and_response,2cd0790e8a6a44008439094e669de6f3,1,0,0,0
+sdc_controller,bd_queue,U4,3,0,3,,U1→U4/bd_host_write U4→U5/bd_data_and_free_count U5→U4/bd_read_release,40acbefa48504b7da8b529ebc1c10961,1,0,2,2
+sdc_controller,transfer_control,U5,10,1,8,U10→U5/dat_transfer_ack,U1→U5/transfer_config_and_status U2→U5/cmd_issue_grant U4→U5/bd_data_and_free_count U5→U1/data_status_update U5→U10/start_dat U5→U2/desc_cmd_issue_req U5→U4/bd_read_release U5→U6/tx_dma_en U5→U7/rx_dma_en,de5b9443933b4b1980fb761d28551a98,1,0,0,0
+sdc_controller,tx_fifo,U8,4,1,4,U10→U8/tx_fifo_rd,U6→U8/tx_fifo_wdata U8→U10/tx_fifo_q U8→U6/tx_fifo_full,c8af57af54ca42349581baef08f43c81,1,0,0,0
+sdc_controller,rx_fifo,U9,5,1,5,U10→U9/rx_fifo_wdata,U7→U9/rx_fifo_rd U9→U10/rx_fifo_full U9→U7/rx_fifo_empty U9→U7/rx_fifo_rdata,e94c934007664710816f6dc6e0db7646,1,0,0,0
+sdc_controller,dat_serial,U10,8,5,8,U10→U5/dat_transfer_ack U10→U8/tx_fifo_rd U10→U9/rx_fifo_wdata U11→U10/sd_clk U12→U10/dat_reset,U5→U10/start_dat U8→U10/tx_fifo_q U9→U10/rx_fifo_full,04106bae80b34277813c71c4c49f2ae0,2,0,1,1
+sdc_controller,sd_clk_div,U11,3,2,3,U11→U10/sd_clk U11→U3/sd_clk,U1→U11/clock_divider_value,07a3a5bba12647aa8844aa2e713ab72e,1,0,0,0

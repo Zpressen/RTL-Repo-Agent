@@ -1,0 +1,31 @@
+任务,阶段,叶模块,尝试目录,相关边,原始预载命中,现有范围可见,同范围相关边优先,全部相关边可见时的容量上限,被范围过滤,可见但未预载
+e203_ifu,stage3_boundary,e203_ifu_pcctrl,6b4c6bc4cec743429ece94505bdc66eb,10,6,10,8,8,,U4:U2:prediction_operands U4:U2:prediction_wait U5:U2:ir_input_ready U8:U2:sys_fetch_ready
+e203_ifu,stage3_boundary,e203_ifu_frontend,ed2cc1f64a2540f7a54b3e9c81724fd1,8,2,8,8,8,,U3:U5:decode_meta U4:U2:prediction_operands U4:U2:prediction_wait U4:U5:muldiv_b2b U4:U5:prdt_taken U5:U4:ir_valid
+e203_ifu,stage3_boundary,e203_ifu_irhold,c398b1a172704e8297cf6d51c61dedab,8,1,8,8,8,,U3:U5:decode_meta U4:U5:muldiv_b2b U4:U5:prdt_taken U5:U10:exec_if U5:U2:ir_input_ready U5:U4:ir_valid U9:U5:complete_instr
+e203_ifu,stage3_boundary,e203_ifu_mempath,971eb45b3181450eac59b6527d815b75,5,1,5,5,5,,U6:U8:access_plan U7:U9:complete_response U8:U7:aligned_response U8:U7:leftover_load
+e203_ifu,stage3_boundary,e203_ifu_rsp,f7df7556a14a4ba2855cdd6045e2ad35,2,0,2,2,2,,U7:U9:complete_response U9:U5:complete_instr
+e203_ifu,stage5,e203_ifu_pcctrl,7e179bf6cf674814b2d95c184c86f320,10,5,5,5,8,U2:U8:sys_fetch_req U4:U2:prediction_operands U4:U2:prediction_wait U5:U2:ir_input_ready U8:U2:sys_fetch_ready,
+e203_ifu,stage5,e203_ifu_frontend,d977f46198c34eb2b75ae6593c262609,8,7,8,8,8,,U5:U4:ir_valid
+e203_ifu,stage5,e203_ifu_irhold,6dafc49caf60452798b13bbbec0076ff,8,5,5,5,8,U3:U5:decode_meta U5:U4:ir_valid U9:U5:complete_instr,
+e203_ifu,stage5,e203_ifu_mempath,798da1a233f14292aded1f070e84a034,5,5,5,5,5,,
+e203_ifu,stage5,e203_ifu_rsp,a56644315e1940b4a8e667c7d43668d3,2,2,2,2,2,,
+sdc_controller,stage3_boundary,wb_slave_regfile,128374d7e9aa4b1db7979c6c189310cf,7,0,7,7,7,,U1:U11:clock_divider_value U1:U12:interrupt_outputs U1:U2:cmd_config_regs U1:U4:bd_host_write U1:U5:transfer_config_and_status U2:U1:cmd_status_update U5:U1:data_status_update
+sdc_controller,stage3_boundary,cmd_controller,313ee48d567e42749277355a8540362d,9,1,9,8,8,,U1:U2:cmd_config_regs U2:U1:cmd_status_update U2:U3:cmd_content_and_settings U2:U3:cmd_req U2:U5:cmd_issue_grant U3:U2:cmd_ack U3:U2:cmd_status_and_response U5:U2:desc_cmd_issue_req
+sdc_controller,stage3_boundary,cmd_serial,2cd0790e8a6a44008439094e669de6f3,6,2,6,6,6,,U2:U3:cmd_content_and_settings U2:U3:cmd_req U3:U2:cmd_ack U3:U2:cmd_status_and_response
+sdc_controller,stage3_boundary,bd_queue,40acbefa48504b7da8b529ebc1c10961,3,0,3,3,3,,U1:U4:bd_host_write U4:U5:bd_data_and_free_count U5:U4:bd_read_release
+sdc_controller,stage3_boundary,transfer_control,de5b9443933b4b1980fb761d28551a98,10,1,10,8,8,,U1:U5:transfer_config_and_status U2:U5:cmd_issue_grant U4:U5:bd_data_and_free_count U5:U10:start_dat U5:U1:data_status_update U5:U2:desc_cmd_issue_req U5:U4:bd_read_release U5:U6:tx_dma_en U5:U7:rx_dma_en
+sdc_controller,stage3_boundary,tx_fifo,c8af57af54ca42349581baef08f43c81,4,1,4,4,4,,U6:U8:tx_fifo_wdata U8:U10:tx_fifo_q U8:U6:tx_fifo_full
+sdc_controller,stage3_boundary,rx_fifo,e94c934007664710816f6dc6e0db7646,5,1,5,5,5,,U7:U9:rx_fifo_rd U9:U10:rx_fifo_full U9:U7:rx_fifo_empty U9:U7:rx_fifo_rdata
+sdc_controller,stage3_boundary,dat_serial,04106bae80b34277813c71c4c49f2ae0,8,5,8,8,8,,U5:U10:start_dat U8:U10:tx_fifo_q U9:U10:rx_fifo_full
+sdc_controller,stage3_boundary,sd_clk_div,07a3a5bba12647aa8844aa2e713ab72e,3,2,3,3,3,,U1:U11:clock_divider_value
+sdc_controller,stage5,wb_slave_regfile,614038416b75417b81ab0e7d98eb7487,7,3,7,7,7,,U1:U4:bd_host_write U1:U5:transfer_config_and_status U2:U1:cmd_status_update U5:U1:data_status_update
+sdc_controller,stage5,cmd_controller,92a5b78ea4d947d3b05444097e7135b4,9,4,9,8,8,,U2:U3:cmd_req U2:U5:cmd_issue_grant U3:U2:cmd_ack U3:U2:cmd_status_and_response U5:U2:desc_cmd_issue_req
+sdc_controller,stage5,cmd_controller,25e738b96fd84046b541bf3402b4767a,9,4,9,8,8,,U2:U3:cmd_req U2:U5:cmd_issue_grant U3:U2:cmd_ack U3:U2:cmd_status_and_response U5:U2:desc_cmd_issue_req
+sdc_controller,stage5,cmd_serial,32ffd321eea640a4b644c5403807d369,6,5,5,5,6,U11:U3:sd_clk,
+sdc_controller,stage5,bd_queue,d8eea06ac19b4626aa230bca9ea6f099,3,3,3,3,3,,
+sdc_controller,stage5,transfer_control,8eba8be2ef5d46c3b3491510f3c81b73,10,1,10,8,8,,U1:U5:transfer_config_and_status U2:U5:cmd_issue_grant U4:U5:bd_data_and_free_count U5:U10:start_dat U5:U1:data_status_update U5:U2:desc_cmd_issue_req U5:U4:bd_read_release U5:U6:tx_dma_en U5:U7:rx_dma_en
+sdc_controller,stage5,tx_fifo,8dd504f0aa4045aaa8c683ac1ffc594d,4,1,4,4,4,,U6:U8:tx_fifo_wdata U8:U10:tx_fifo_q U8:U6:tx_fifo_full
+sdc_controller,stage5,rx_fifo,3e627c84c79a4072835c3dc678811ef5,5,1,5,5,5,,U7:U9:rx_fifo_rd U9:U10:rx_fifo_full U9:U7:rx_fifo_empty U9:U7:rx_fifo_rdata
+sdc_controller,stage5,dat_serial,b71b1d457887455390366b4f2340c3d7,8,4,6,6,8,U11:U10:sd_clk U9:U10:rx_fifo_full,U5:U10:start_dat U8:U10:tx_fifo_q
+sdc_controller,stage5,dat_serial,162e506e10ec49bcb966485b6033d690,8,4,6,6,8,U11:U10:sd_clk U9:U10:rx_fifo_full,U5:U10:start_dat U8:U10:tx_fifo_q
+sdc_controller,stage5,sd_clk_div,5097d14c4400428d858f98f8bb5521a9,3,3,3,3,3,,

@@ -367,10 +367,17 @@ RETURN count(n) AS touched
         relationships_touched = 0
         reltype_counts: Dict[str, int] = {}
         for reltype, rows in by_rel.items():
+            # NativePlanningGraph emits both endpoints in this run's fact namespace.
+            # Include the label so Neo4j can seek its unique uid index, even when
+            # an incremental publication only sends edges to previously stored facts.
+            native = all(row.get("run_id") and all(
+                str(row[key]).startswith(f"{row['run_id']}:native:") for key in ("source_uid", "target_uid")
+            ) for row in rows)
+            label = ":NativePlanningFact" if native else ""
             cypher = f"""
 UNWIND $rows AS row
-MATCH (s {{uid: row.source_uid}})
-MATCH (t {{uid: row.target_uid}})
+MATCH (s{label} {{uid: row.source_uid}})
+MATCH (t{label} {{uid: row.target_uid}})
 MERGE (s)-[r:{reltype} {{uid: row.uid}}]->(t)
 SET r += row
 RETURN count(r) AS touched

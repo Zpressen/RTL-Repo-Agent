@@ -1,4 +1,8 @@
-"""Stage5: native compact boundaries, code-only generation, per-fragment recovery."""
+"""Legacy fragment generator retained for frozen compatibility cases.
+
+New ``module_context_v1`` runs use ``NativePlannerRunner``'s atomic module
+generator and never enter this agent.
+"""
 from pathlib import Path
 import json
 import re
@@ -27,7 +31,7 @@ def fragment_dependencies(blocks, block_id):
     return dependencies
 
 
-def fragment_issues(code, skeleton, block, child_interfaces=None, *, support_code='', retain_unconfirmed=False,
+def fragment_issues(code, skeleton, block, child_interfaces=None, *, support_code='', retain_unconfirmed=False, required_writes=None, combinational_outputs=(),
                     **compiler_options):
     if re.search(r'\b(?:module|endmodule)\b', re.sub(r'//[^\n]*|/\*.*?\*/', '', code, flags=re.S)):
         issue = 'Return module body fragment only; instantiate fixed dependencies without defining them'
@@ -59,8 +63,9 @@ def fragment_issues(code, skeleton, block, child_interfaces=None, *, support_cod
     if outputs.intersection(shared) - set(block.writes):
         issues.append(Issue(('code',), 'Fragment drives another block shared signal: ' +
                             ', '.join(sorted(outputs.intersection(shared) - set(block.writes)))))
-    if set(block.writes) - outputs:
-        issues.append(Issue(('code',), 'Missing shared writes: ' + ', '.join(sorted(set(block.writes) - outputs))))
+    expected_writes = set(block.writes if required_writes is None else required_writes)
+    if expected_writes - outputs:
+        issues.append(Issue(('code',), 'Missing shared writes: ' + ', '.join(sorted(expected_writes - outputs))))
     # Constants are immutable module context. Clock/reset signals already have
     # an explicit boundary in clock_events; no duplicate reads entry is needed.
     implicit_reads = frame_constants(frame) | {event.split()[-1] for event in block.clock_events}
@@ -69,11 +74,21 @@ def fragment_issues(code, skeleton, block, child_interfaces=None, *, support_cod
         issues.append(Issue(('code',), 'Unplanned shared reads: ' + ', '.join(sorted(unexpected_reads))))
     for name in set(report.declarations).intersection(shared):
         issues.append(Issue(('code',), f'Do not redeclare shared signal {name}'))
+    clock_conflicts = {}
     for assignment in report.assignments:
         if assignment.scope != 'module':continue
-        if set(base_signal(w) for w in assignment.targets).intersection(shared):
-            if set(assignment.clock_events) != set(block.clock_events):
-                issues.append(Issue(('code',), 'Shared assignment clock/reset events differ from block boundary'))
+        targets = {base_signal(w) for w in assignment.targets}.intersection(shared)
+        actual = tuple(sorted(set(assignment.clock_events)))
+        for target in targets:
+            expected = () if target in combinational_outputs else tuple(sorted(set(block.clock_events)))
+            if expected != actual:
+                signals, first_line = clock_conflicts.setdefault((expected, actual), (set(), assignment.line))
+                signals.add(target)
+                clock_conflicts[expected, actual] = (signals, min(first_line, assignment.line))
+    for (expected, actual), (signals, first_line) in clock_conflicts.items():
+        issues.append(Issue(('code',), 'Shared assignment clock/reset events differ from block boundary for '
+                            f'{sorted(signals)} from source line {first_line}. '
+                            f'Expected {list(expected)}, observed {list(actual)}.'))
     return issues, report
 
 

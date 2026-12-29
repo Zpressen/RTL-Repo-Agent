@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from zerorepo.config.paths import realbench_root, verilator_bin
+from zerorepo.config.paths import chipverilog_root, realbench_root, verilator_bin
 
 from .common import expand, protect_config, redact
 from .verification import inspect_task
@@ -20,9 +20,28 @@ from .verification import inspect_task
 BUILTINS = ("zerorepo", "codex", "claude_code")
 
 
+def module_config(config: dict) -> dict:
+    """Keep the source config fingerprint unchanged for retry and resume."""
+    from zerorepo.rtl_impl.module_planner.schemas.workflow import module_planner_settings
+    from .repair_budget import REPO_CODEX_REPAIR_LIMIT
+
+    planner = module_planner_settings(config.get("rtl_module_planner"))
+    result = dict(config, rtl_module_planner=planner)
+    if planner["runtime"] == "codex" and planner["method"] == "adaptive_v2":
+        debug = dict(config.get("rtl_debug", {}))
+        debug.setdefault("backend", "codex")
+        debug["enabled"] = True
+        debug["max_trials"] = max(1, min(REPO_CODEX_REPAIR_LIMIT, int(debug.get("max_trials", REPO_CODEX_REPAIR_LIMIT))))
+        result["rtl_debug"] = debug
+    return result
+
+
 def discover_tasks(dataset: Path, benchmark: str = "rtl_dataset") -> dict[str, dict]:
     if benchmark == "realbench":
         from .realbench import discover
+        return discover(dataset)
+    if benchmark == "chipverilog":
+        from .chipverilog import discover
         return discover(dataset)
     tasks = {}
     if not dataset.is_dir():
@@ -183,6 +202,9 @@ def preflight(config: dict, tasks: dict, agents: list[str]) -> dict:
     shared = []
     settings = dict(config.get("experiments", {}))
     settings.setdefault("reference_root", config.get("rtl_debug", {}).get("oracle_root") or str(realbench_root()))
+    benchmarks = {task.get("benchmark", "rtl_dataset") for task in tasks.values()}
+    if benchmarks == {"chipverilog"}:
+        settings.setdefault("chipverilog", config.get("experiments", {}).get("chipverilog", {}))
     if not config["llm"].get("api_key"):
         shared.append("Missing llm.api_key (or its provider environment variable)")
     if config["llm"].get("base_url"):
@@ -190,8 +212,11 @@ def preflight(config: dict, tasks: dict, agents: list[str]) -> dict:
     python = executable_info([python_binary(config)])
     shared.extend(python["errors"])
     toolbin = toolchain_bin(config)
-    tool = executable_info([str(Path(toolbin) / "verilator") if toolbin else "verilator"])
-    shared.extend(tool["errors"])
+    if benchmarks == {"chipverilog"}:
+        tool = {"errors": [], "version": None}
+    else:
+        tool = executable_info([str(Path(toolbin) / "verilator") if toolbin else "verilator"])
+        shared.extend(tool["errors"])
     task_results = {}
     for name, task in tasks.items():
         try:
@@ -228,11 +253,34 @@ def preflight(config: dict, tasks: dict, agents: list[str]) -> dict:
                 info["dependencies"] = {"neo4j": check_neo4j(config)}
                 info["errors"].extend(info["dependencies"]["neo4j"]["errors"])
                 info["warnings"] = info["dependencies"]["neo4j"]["warnings"]
+                from zerorepo.rtl_impl.module_planner.schemas.workflow import WorkflowSettings
+                planner = WorkflowSettings.from_config(config.get("rtl_module_planner", {}))
                 debug = config.get("rtl_debug", {})
-                if debug.get("enabled", True) and debug.get("backend", "repo_react") == "codex":
+                if planner.runtime == "codex":
+                    from zerorepo.rtl_impl.codex_debug.provider import model_catalog, provider_config
+                    from zerorepo.rtl_impl.debug_agent.config import OpenAIConfig
+                    from zerorepo.rtl_impl.reference_isolation import command_for
+
+                    native = executable_info([binary(config, "codex")])
+                    info["dependencies"]["codex"] = native
+                    info["errors"].extend(native["errors"])
+                    if not native["errors"]:
+                        isolated = subprocess.run(command_for(["/bin/true"], cwd=Path("/tmp"), isolate_network=True),
+                                                  capture_output=True, timeout=15)
+                        if isolated.returncode:
+                            info["errors"].append("Could not start the Linux RTL reference sandbox")
+                    llm = config["llm"]
+                    catalog = model_catalog(provider_config(OpenAIConfig(model=llm["model"], base_url=llm.get("base_url"))))
+                    if planner.include_spec_images and catalog and "image" not in catalog["models"][0]["input_modalities"]:
+                        for name, task in tasks.items():
+                            spec = Path(task["spec"])
+                            if re.search(r"!\[[^\]]*\]\([^)]+\)", spec.read_text(encoding="utf-8")):
+                                task_results[name]["errors"].append(
+                                    "This specification contains images; select a vision-capable Codex model")
+                elif debug.get("enabled", True) and debug.get("backend", "repo_react") == "codex":
                     dependency = executable_info([debug.get("codex_bin", "codex")])
                     info["errors"].extend("ZeroRepo Codex debug: " + e for e in dependency["errors"])
-        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             info["errors"].append(f"Agent configuration: {exc}")
         results[agent] = info
     return {"agents": results, "tasks": task_results, "toolchain_bin": toolbin, "verilator": tool.get("version")}

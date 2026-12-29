@@ -4,7 +4,7 @@ RPG-ZeroRepo 是一个从规格文档生成代码、并结合工具检查和修�
 
 仓库也保留了基于 Repository Planning Graph（RPG）的通用软件仓库生成代码。下面的环境和运行说明以当前 `rtl_planner` 主线为主。
 
-网页 demo 和交互工作台已拆分到独立的 RTL-Studio 仓库。本仓库负责 Agent 核心、CLI 和规格数据，运行工件保存在本地；Studio 通过 Python 包依赖调用这里的 Agent。详见 [迁移说明](docs/rtl-studio-migration.md)。
+网页工作台、API 和部署脚本已迁至独立的 RTL-Studio 仓库。Studio 通过 Python 包 `zerorepo-agent` 调用本仓库，`repo_root` 指向 Studio，`agent_root` 指向这里。启动和迁移记录见 Studio 仓库的 README 和 `migration-manifest.json`。使用本仓库的 CLI 无需安装网页依赖。
 
 ## 项目功能
 
@@ -22,7 +22,7 @@ flowchart LR
     A[Markdown 规格] --> B[事实与接口]
     B --> C[模块架构]
     C --> D[内部骨架与局部任务]
-    D --> E[片段生成与语义合并]
+    D --> E[RTL 生成与组装]
     E --> F[语法与系统验证]
     F --> G[调试与候选验证]
     G --> F
@@ -31,15 +31,13 @@ flowchart LR
 
 规划主线包含 Stage1—Stage6。Stage1—Stage4 准备事实、架构、骨架和任务；随后按模块执行 Stage5 片段生成和 Stage6 合并。源码中的阶段完成状态、语法通过状态和功能验证结果需要分别查看。
 
-当前统一规划版本是 **`planning_compact_v3`**。仓库模式保留三候选架构、双轮排名和必要仲裁；新模块批次使用 **`module_flow_v2`**，在 Stage3 同时规划共享声明和内部功能块，Stage2 职责工件由功能块派生。Stage4 在两种模式下都只做程序排序。RealBench 模块在 Stage5 遇到个别生成或结构问题时保留证据，Stage6 可交付部分候选，统一验证和调试负责补齐。
+新建 RealBench 模块级实验时，ZeroRepo 默认使用 [原生工作流](docs/rtl-native-workflow.md) 的 `adaptive_v2` 方法。顶层接口固定，生成器根据模块责任、时钟域和依赖选择整模块或分组生成。程序组装候选并交给 RealBench 验证，功能失败时进入修复流程。
 
-原始规格和图片各冻结一份；需求使用短来源 ID。模型上下文只包含当前块、相关原文、接口、共享声明和直接依赖，其他内容通过工具读取。已移除逐条行为义务、状态角色覆盖、合同副本、证据逐字绑定及长篇自评。KG、AST、仿真、波形、阶段/片段检查点与修复预算继续保留。
-
-新版必须新建批次。旧检查点不转换、不重新生成；历史批次通过修改前冻结的运行时续跑。字段审计、离线成本口径、恢复命令及验证记录见 [精简规划说明](docs/compact-planning.md)。离线结构缩减不能当成已测得的账单降幅。
+批次中的 `planning_native_v1` 标记原生规划协议，`module_flow_v2` 标记模块任务边界。具体方法见运行记录的 `native_method` 和运行 ID。旧版 `planning_compact_v3` 的字段、成本审计和恢复方式见 [精简规划](docs/compact-planning.md)。
 
 ## 在云服务器上运行
 
-仓库包含 Agent 源码、`rtl_dataset/`、`rtl_dataset_module/` 和 `RealBench/` 输入资源。
+仓库包含 Agent 源码、`rtl_dataset/` 和 `RealBench/` 输入资源。
 Python 环境、凭据、数据库状态和实验结果不随仓库上传。
 
 ```bash
@@ -300,7 +298,7 @@ python scripts/run_rtl_experiments.py run \
 
 #### RealBench 模块级实验
 
-ZeroRepo 可加 `--rtl-flow module`，在原 `PlannerRunner` 中运行固定模块流程。Stage1 从目标规格提取行为需求，Stage3 一次完成职责划分和内部骨架，Stage4 程序排序，Stage5/6 按块生成与拼装。固定依赖由编译器使用完整接口，模型默认收到直连接口并可按需查阅其他声明和宏。KG 按 YAML 记录规划和验证证据。默认 `--rtl-flow repo` 使用仓库架构规划，Codex/CC adapter 不受此参数影响。
+RealBench 的 ZeroRepo 任务默认使用 `--rtl-flow module`。固定端口、参数、宏头文件和依赖接口后，规划器跳过仓库架构搜索。需要仓库架构规划时可以显式指定 `--rtl-flow repo`。该选项只影响 ZeroRepo。
 
 ```bash
 python scripts/run_rtl_experiments.py run --benchmark realbench \
@@ -309,7 +307,7 @@ python scripts/run_rtl_experiments.py run --benchmark realbench \
   --config configs/zerorepo_config.yaml --dry-run
 ```
 
-去掉 `--dry-run` 才启动实验。流程及版本写入批次、汇总与检查点，`resume/retry` 自动继承；旧批次不能原地切换流程。模块流程使用冻结的接口，支持旧式端口声明、宏配置和组合 ROM；统一模块验证及 YAML debug 后端负责编译与功能修复，不再额外启动一套语法修复循环。首次完整候选结果和最多 15 轮修订后的独立复验分开记录；环境错误保留候选和预算，标为可恢复中断，不驱动模型盲改代码。
+去掉 `--dry-run` 才启动实验。`adaptive_v2` 的修复轮数由 `rtl_debug.max_trials` 控制，默认和上限均为 30。首次验证通过且组装完整时直接进入独立终验。`resume` 沿用原批次的方法和已用预算，`retry` 创建新的 attempt。
 
 模块编译跨进程限制为 1，锁等待不计入编译时限；队列等待时间与实际编译耗时分别保存在编译结果中。全部 60 项的资源与接口检查可运行 `python scripts/check_module_flow_resources.py`，报告在本地保存为 `docs/module-flow-resource-audit.json`（不提交）。完整命令见 [run_command.md](run_command.md#zerorepo-模块规划流程)。
 
@@ -371,9 +369,9 @@ python scripts/calibrate_realbench_modules.py --workers 3
 
 这些顶层名现在表示整组；仅测试自身用 `module:<模块名>`，例如 `module:aes_cipher_top`。设计族入口 `sdc`（14 项）、`aes`（6 项）、`e203_hbirdv2`（40 项）继续可用。任务组遵循原模块定义顺序；当前模块的所有 Agent、重复实验及最终复验结束后再开始下一个，失败或阻塞后继续下一模块。`--dry-run` 显示展开顺序，`retry/resume` 继承顺序。组间共享模块按首次出现去重；其他单模块名和 `all` 的原有并行调度保持不变。E203 CPU 展开包含原 `system_info` 漏列的 `e203_cpu`。
 
-公开输入包括原规格、现存引用图片、宏头文件及依赖接口声明，不包含目标或依赖实现。原验证资源单独快照并校验指纹。每轮 `verification/history/check-*` 保留 `compile.log`、`sim.log`、`result.json`、`trace_report.json`、`source_manifest.json` 和可用的 `wave.vcd`；最终结果来自框架对最终 RTL 快照的独立复验。`initial_evaluation_status` 记录第一次验证结果，`evaluation_status` 为最终复验结果；验证调用数、Agent 自报修复轮数分开记录，不能将修复后的成功率视为一次生成 pass@k。
+公开输入包括原规格、宏头文件和依赖接口声明。原生模块任务默认使用纯文本，验证资源单独冻结。初验与终验结果分别查看 `initial_evaluation_file` 和 `evaluation_file`。运行时可用 `watch` 区分保留版本和最近试修版本的失配数。统计一次生成通过率时使用初验结果。
 
-模块实验由框架强制执行 15 次修订上限：首次提交不计修复，因此最多接收 16 个 RTL 版本。按冻结源码指纹识别提交，未修改的重复验证复用结果；回退至以前版本也消耗一次修订。验证服务在编译前锁定预算，并冻结获准源码；达到上限后 Worker 停止 Agent 及子进程，最后对获准版本独立复验，不接收超额修改。最后版本通过仍记为 `completed / pass`；失败则记执行状态 `repair_budget_exhausted`，功能评测结果独立记录。
+使用提交账本的模块级基线（如 Codex 和 Claude Code）允许首次提交和最多 15 次修订。重复提交相同的代码复用验证结果，回退到此前版本也会消耗一次修订。达到上限后，框架对最后获准的版本独立复验。
 
 账本及候选源码保存在批次的 `repair_budgets/<run_id>/attempt_*/`。Agent 通过本 attempt 内的文件队列请求验证，受信 Worker 维护账本，避免沙箱写权限问题。监控显示 `repairs=已用/上限`，JSON/CSV 记录 `repair_rounds_used`、`candidate_submissions`、`max_repair_rounds`、`repair_budget_exhausted`、`stop_reason`。`resume` 保留原 attempt 和已用预算，不重跑已结束项；`retry` 是显式创建新独立 attempt，重新计数。旧 attempt 有验证历史但无强制预算账本时，恢复会报错，不会重置次数。系统级预算不变，当前已经运行的 Worker 不热更新，代码不会自动重启现有实验。
 
@@ -564,14 +562,7 @@ python main.py \
 
 `PlannerRunner.run(task, end_stage="stage4")` 停在规划之后；`end_stage="stage6", run_system_debug=False` 生成完整 RTL 后停止。继续使用 `resume=True`；恢复不会把修复后的 RTL 覆盖成旧片段。模型、原始输入、流程或规划实现指纹不兼容时拒绝复用，不清空已耗预算。超时、编译环境或必需 KG 故障与功能失败分别记录。
 
-新版实验仍使用 `resume --batch ...` 和 `watch --batch ...`，汇总包含 `planning_version`。历史 ZeroRepo 批次须使用冻结入口：
-
-```bash
-.legacy_runtimes/pre_compact_20261121T114921Z/resume.sh \
-  --batch rtl_experiments/_batches/<旧批次ID> --dry-run
-```
-
-检查续跑列表后，去掉 `--dry-run` 才恢复。入口使用旧批次的原配置与旧代码；凭据从当前配置读取，不存入快照。详细规则见 [恢复说明](docs/compact-planning.md#历史批次续跑)。
+批次使用 `status --batch <批次ID>` 查看状态，用 `resume --batch <批次ID> --dry-run` 检查续跑计划。旧版本的兼容范围见 [历史批次续跑](docs/compact-planning.md#历史批次续跑)。
 
 ## 代码目录
 
@@ -586,10 +577,8 @@ python main.py \
 | `zerorepo/rtl_impl/kg_agent/`、`rtl_kg/` | 规划语义图、RTL 结构解析和 Neo4j 集成 |
 | `zerorepo/rtl_impl/debug_agent/`、`repo_react/`、`codex_debug/` | 检查、仿真适配和调试后端 |
 | `zerorepo/rtl_impl/rtl_memory/` | 调试经验、版本和使用记录 |
-| `zerorepo/rpg_gen/`、`rpg_encoder/`、`code_gen/` | 通用 RPG 与代码生成组件 |
 | `tests/` | Agent 单元和回归测试；网页测试已迁至 Studio |
-| `docs/` | 系统说明、设计报告和迁移记录 |
-| `langfuse_local/` | 单独的本地观测示例，说明见其 README |
+| `docs/` | 工作流说明、实验分析和论文材料 |
 
 ## 开发检查
 
@@ -631,9 +620,9 @@ python -m pytest \
 ## 相关文档
 
 - [常用命令](run_command.md)
-- [RTL Agent 系统说明](docs/rtl_agent_system_description.md)
-- [Planner 局部修复](docs/planner_local_repair.md)
+- [原生工作流与 adaptive_v2](docs/rtl-native-workflow.md)
+- [精简规划与旧批次恢复](docs/compact-planning.md)
+- [模块级基准接入调研](docs/module-benchmark-integration.md)
 - [RepoReAct 设计说明](docs/reporeact-design-report.md)
 - [Codex 调试集成](docs/codex_debug_mcp.md)
-- [RTL Studio 迁移说明](docs/rtl-studio-migration.md)
 - [MIT License](LICENSE)

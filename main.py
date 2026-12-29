@@ -391,8 +391,17 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
 
                     from zerorepo.rtl_impl.artifact_retention import ArtifactRetention
                     planner_output_root = case_layout.case_root
-                    from zerorepo.rtl_impl.planning_version import require_case_version
-                    require_case_version(planner_output_root)
+                    from zerorepo.rtl_impl.module_planner.schemas.workflow import WorkflowSettings
+                    from zerorepo.rtl_impl.planning_version import NATIVE_PLANNING_VERSION, PLANNING_VERSION, require_case_version
+                    planner_settings = config.get("rtl_module_planner", {}) or {}
+                    if getattr(args, "rtl_flow", "repo") == "module":
+                        from zerorepo.rtl_impl.module_planner.schemas.workflow import module_planner_settings
+                        # Old native cases have no policy file. Keep their original defaults on resume.
+                        if not args.resume or (planner_output_root / "plan/state/native/policy.json").is_file():
+                            planner_settings = module_planner_settings(planner_settings)
+                    workflow_settings = WorkflowSettings.from_config(planner_settings)
+                    native_planner = workflow_settings.runtime == "codex"
+                    require_case_version(planner_output_root, NATIVE_PLANNING_VERSION if native_planner else PLANNING_VERSION)
                     artifact_config = (config.get("rtl_module_planner", {}) or {}).get("artifacts", {})
                     ArtifactRetention(case_layout, (artifact_config or {}).get("retention", "compact")).initialize(spec.project_name)
                     merged_dir = case_layout.rtl
@@ -480,11 +489,12 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                         return image_paths
 
                     from zerorepo.rtl_spec_reader import public_testbench_top
+                    include_spec_images = not native_planner or workflow_settings.include_spec_images
                     task_input = PlannerTaskInput(
                         task_id=spec.project_name,
                         required_top_module=getattr(args, "rtl_top_module", None) or public_testbench_top(spec.spec_file_path) or "",
                         spec_md_files=[str(spec.spec_file_path.resolve())],
-                        spec_images=_discover_spec_images(),
+                        spec_images=_discover_spec_images() if include_spec_images else [],
                         project_type="light_repo_spec2rtl",
                         notes="Standalone RTL module planning run from main.py",
                     )
@@ -496,21 +506,30 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                         task_input.required_top_module = context["top_module"]
                         task_input.top_spec_file = str(spec.spec_file_path.resolve())
 
-                    planner_runner = PlannerRunner(
-                        output_root=planner_output_root,
-                        artifacts=artifact_config,
-                        llm_config=planner_llm_config,
-                        request_policy=(config.get("rtl_module_planner", {}) or {}).get("request_policy"),
-                        execution_policy=(config.get("rtl_module_planner", {}) or {}).get("execution_policy"),
-                        retrieval_limits=(config.get("rtl_module_planner", {}) or {}).get("retrieval_limits"),
-                        debug_config=RtlDebugConfig.from_mapping(
-                            config.get("rtl_debug", {}) or {},
-                            openai_config=debug_openai_config_from_planner_config(planner_llm_config),
-                        ),
-                        logger=logger,
-                        kg_service=kg_service,
-                        checkpoint_dir=spec_checkpoint_dir,
-                    )
+                    debug_llm = debug_openai_config_from_planner_config(planner_llm_config)
+                    debug_config = RtlDebugConfig.from_mapping(config.get("rtl_debug", {}) or {}, openai_config=debug_llm)
+                    if native_planner:
+                        from zerorepo.experiments.config import binary
+                        from zerorepo.rtl_impl.module_planner.workflow import NativePlannerRunner
+
+                        planner_runner = NativePlannerRunner(
+                            output_root=planner_output_root, settings=planner_settings, llm_config=debug_llm,
+                            debug_config=debug_config, kg_service=kg_service, logger=logger, binary=binary(config, "codex"),
+                            kg_mode=rtl_kg_cfg.get("mode", "required") if rtl_kg_cfg.get("enabled") else "disabled",
+                        )
+                    else:
+                        planner_runner = PlannerRunner(
+                            output_root=planner_output_root,
+                            artifacts=artifact_config,
+                            llm_config=planner_llm_config,
+                            request_policy=(config.get("rtl_module_planner", {}) or {}).get("request_policy"),
+                            execution_policy=(config.get("rtl_module_planner", {}) or {}).get("execution_policy"),
+                            retrieval_limits=(config.get("rtl_module_planner", {}) or {}).get("retrieval_limits"),
+                            debug_config=debug_config,
+                            logger=logger,
+                            kg_service=kg_service,
+                            checkpoint_dir=spec_checkpoint_dir,
+                        )
                     _run_rtl_planner_case(planner_runner, task_input, args, logger, spec.project_name)
                     continue
 
@@ -877,6 +896,8 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
         
     except KeyboardInterrupt:
         logger.warning("⚠️ User interrupted execution")
+        if args.phase == "rtl_planner" and locals().get("native_planner"):
+            raise SystemExit(130)
         return False
         
     except Exception as e:

@@ -762,6 +762,7 @@ def test_real_main_initializes_kg_before_compact_planning_and_resumes(tmp_path, 
     config = tmp_path / 'config.yaml'
     config.write_text(yaml.safe_dump({'llm': {'provider': 'openai', 'model': 'offline-test',
         'api_key': 'test-only-credential'}, 'rtl_kg': {'enabled': True, 'mode': 'required'},
+        'rtl_module_planner': {'runtime': 'legacy'},  # Exercise the injected compact FakeModel.
         'rtl_debug': {'enabled': False}}))
     initialized = []
     def initialize(service):
@@ -1200,6 +1201,37 @@ def test_array_write_drivers_remain_checked_after_assembly():
     assert assembly_issues(code+'always @(posedge clk) mem[1] <= d; endmodule',skeleton,'dut')[0] == []
     issues, _ = assembly_issues(code+'always @(posedge clk) mem[0] <= d; endmodule',skeleton,'dut')
     assert 'Multiple drivers: mem' in issues
+
+
+@pytest.mark.parametrize("wide_input", [False, True])
+def test_assembly_counts_drivers_in_the_compiled_preprocessor_branch(tmp_path, wide_input):
+    from zerorepo.rtl_impl.module_planner.agents.stage6_merge_agent import assembly_issues
+
+    (tmp_path / "width.vh").write_text("`define WIDE_INPUT\n" if wide_input else "// Narrow input\n")
+    skeleton = Skeleton(
+        header="module dut(input [7:0] a, input [15:0] b, output [7:0] y);",
+        blocks=[Block(id="select", kind="combinational", goal="Select data", reads=["a", "b"], writes=["y"])],
+    )
+    code = skeleton.header + """
+wire [7:0] data;
+`ifdef WIDE_INPUT
+assign data = b[7:0];
+`else
+assign data = a;
+`endif
+assign y = data;
+endmodule
+"""
+    issues, report = assembly_issues(code, skeleton, "dut", headers=["width.vh"], include_dirs=[tmp_path])
+    assert report.syntax_check["status"] == "pass"
+    assert issues == []
+    assert [(a.line, a.expression) for a in report.assignments if a.targets == ["data"]] == (
+        [(4, "b[7:0]")] if wide_input else [(6, "a")]
+    )
+
+    duplicate = code.replace("endmodule", "assign data = ~a;\nendmodule")
+    issues, _ = assembly_issues(duplicate, skeleton, "dut", headers=["width.vh"], include_dirs=[tmp_path])
+    assert "Multiple drivers: data" in issues
 
 
 def test_real_clocking_block_drive_is_not_an_ordinary_array_assignment():
